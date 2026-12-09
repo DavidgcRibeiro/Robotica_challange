@@ -1,3 +1,5 @@
+from glob import glob
+
 from setuptools import find_packages, setup
 
 package_name = 'lite6_checkers'
@@ -15,6 +17,8 @@ setup(
         ('share/' + package_name + '/models/' + piece,
          ['models/' + piece + '/model.sdf', 'models/' + piece + '/model.config'])
         for piece in ('checker_white', 'checker_black', 'dama_white', 'dama_black')
+    ] + [
+        ('share/' + package_name + '/casos_t12', glob('casos_t12/*.json')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -28,6 +32,8 @@ setup(
             'spawn_piece = lite6_checkers.spawn_piece:main',
             'make_piece_sdf = lite6_checkers.make_piece_sdf:main',
             'make_board_sdf = lite6_checkers.make_board_sdf:main',
+            'play = lite6_checkers.play:main',
+            'run_t12 = lite6_checkers.run_t12:main',
         ],
     },
 )

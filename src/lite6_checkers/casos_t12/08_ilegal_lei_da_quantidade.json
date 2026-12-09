@@ -1,0 +1,19 @@
+{
+  "descricao": "Captura de 1 quando há uma de 2.",
+  "vez": "brancas",
+  "brancas": [
+    "a1",
+    "c3",
+    "e3",
+    "g3"
+  ],
+  "pretas": [
+    "b8",
+    "d4",
+    "f6",
+    "h8"
+  ],
+  "lance": "e3xc5",
+  "esperado": "recusado",
+  "damas": []
+}

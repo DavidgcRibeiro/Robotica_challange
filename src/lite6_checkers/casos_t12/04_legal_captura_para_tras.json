@@ -1,0 +1,13 @@
+{
+  "descricao": "A pedra captura para trás.",
+  "vez": "brancas",
+  "brancas": [
+    "e5"
+  ],
+  "pretas": [
+    "d4"
+  ],
+  "lance": "e5xc3",
+  "esperado": "aceite",
+  "damas": []
+}

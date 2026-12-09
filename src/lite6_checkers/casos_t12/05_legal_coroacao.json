@@ -1,0 +1,13 @@
+{
+  "descricao": "Pedra chega à fila 8 e é coroada.",
+  "vez": "brancas",
+  "brancas": [
+    "e7"
+  ],
+  "pretas": [
+    "a5"
+  ],
+  "lance": "e7-d8",
+  "esperado": "aceite",
+  "damas": []
+}

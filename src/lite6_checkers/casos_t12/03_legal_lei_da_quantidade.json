@@ -1,0 +1,19 @@
+{
+  "descricao": "Lei da quantidade força a cadeia de 2 peças.",
+  "vez": "brancas",
+  "brancas": [
+    "a1",
+    "c3",
+    "e3",
+    "g3"
+  ],
+  "pretas": [
+    "b8",
+    "d4",
+    "f6",
+    "h8"
+  ],
+  "lance": "c3xe5xg7",
+  "esperado": "aceite",
+  "damas": []
+}

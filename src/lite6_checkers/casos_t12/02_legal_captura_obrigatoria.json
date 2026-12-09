@@ -1,0 +1,14 @@
+{
+  "descricao": "Há captura e ela é feita: captura obrigatória tratada como declarado.",
+  "vez": "brancas",
+  "brancas": [
+    "c3",
+    "g3"
+  ],
+  "pretas": [
+    "d4"
+  ],
+  "lance": "c3xe5",
+  "esperado": "aceite",
+  "damas": []
+}

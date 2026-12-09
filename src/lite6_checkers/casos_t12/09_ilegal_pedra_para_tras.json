@@ -1,0 +1,13 @@
+{
+  "descricao": "Pedra a andar para trás sem capturar.",
+  "vez": "brancas",
+  "brancas": [
+    "d4"
+  ],
+  "pretas": [
+    "h8"
+  ],
+  "lance": "d4-c3",
+  "esperado": "recusado",
+  "damas": []
+}

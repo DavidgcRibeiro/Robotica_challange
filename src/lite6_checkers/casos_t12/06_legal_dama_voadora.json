@@ -1,0 +1,15 @@
+{
+  "descricao": "Dama voadora desliza 5 casas.",
+  "vez": "pretas",
+  "brancas": [
+    "h2"
+  ],
+  "pretas": [
+    "b8"
+  ],
+  "damas": [
+    "b8"
+  ],
+  "lance": "b8-g3",
+  "esperado": "aceite"
+}
