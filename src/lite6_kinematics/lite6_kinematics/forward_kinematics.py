@@ -60,100 +60,65 @@ BASE_FRAME = 'link_base'
 # Part B - the maths
 # =============================================================================
 def dh_table(q) -> np.ndarray:
-    """Modified DH parameters of the Lite 6 for joint vector q.
-
-    Args:
-        q: six joint angles (rad), controller convention, order joint1..joint6.
-
-    Returns:
-        A (6, 4) float array. Row i-1 (i = 1..6) holds, in this order:
-
-            [ a_{i-1} (m),  alpha_{i-1} (rad),  d_i (m),  theta_i (rad) ]
-
-        theta_i is the DH joint angle: the joint angle plus the constant
-        offset between your frames and the controller's zero,
-        theta_i = q_i + theta_offset_i. So dh_table(zeros(6)) is the table
-        with the offsets alone.
-    """
-    # TODO (LW1, Part B): the table you derived in Part A, with the joint
-    # angles added to the theta column.
-    raise NotImplementedError('dh_table() is not implemented yet')
+    q = np.asarray(q, dtype=float)
+    a      = np.array([0.0, 0.0, 0.200, 0.087, 0.0, 0.0])
+    alpha  = np.deg2rad([0, -90, 180, 90, 90, -90])
+    d      = np.array([0.2433, 0.0, 0.0, 0.2276, 0.0, 0.0615])
+    offset = np.deg2rad([0, -90, -90, 0, 0, 0])
+    return np.column_stack([a, alpha, d, q + offset])
 
 
 def mdh_transform(a: float, alpha: float, d: float, theta: float) -> np.ndarray:
-    """Transform from frame {i-1} to frame {i}, ^{i-1}_i T, modified DH.
-
-    Args:
-        a:     a_{i-1}     (m)
-        alpha: alpha_{i-1} (rad)
-        d:     d_i         (m)
-        theta: theta_i     (rad) - the DH angle, offset already included
-
-    Returns:
-        (4, 4) homogeneous transform.
-    """
-    # TODO (LW1, Part B)
-    raise NotImplementedError('mdh_transform() is not implemented yet')
+   
+    ca, sa = np.cos(alpha), np.sin(alpha)
+    ct, st = np.cos(theta), np.sin(theta)
+    return np.array([
+        [ct,      -st,      0.0,  a],
+        [st * ca,  ct * ca, -sa, -sa * d],
+        [st * sa,  ct * sa,  ca,  ca * d],
+        [0.0,      0.0,      0.0, 1.0],
+    ])
 
 
 def forward_kinematics(q, all_frames: bool = False):
-    """Pose of the end-effector, ^0_6 T, for joint vector q.
-
-    Args:
-        q: six joint angles (rad), controller convention, order joint1..joint6.
-        all_frames: if True, return every frame instead of only the last one.
-
-    Returns:
-        all_frames=False: (4, 4) array ^0_6 T.
-        all_frames=True:  list of seven (4, 4) arrays
-                          [^0_0 T (identity), ^0_1 T, ^0_2 T, ..., ^0_6 T].
-
-    Uses dh_table(q) and mdh_transform().
-    """
-    # TODO (LW1, Part B): chain mdh_transform() over the rows of dh_table(q),
-    # starting from the identity.
-    raise NotImplementedError('forward_kinematics() is not implemented yet')
+    T = np.eye(4)
+    frames = [T]
+    for a, alpha, d, theta in dh_table(q):
+        T = T @ mdh_transform(a, alpha, d, theta)
+        frames.append(T)
+    return frames if all_frames else T
 
 
 # =============================================================================
 # Part C - the node
 # =============================================================================
 class FkNode(Node):
-    """Reads the joint angles and publishes the pose of the end-effector.
-
-    Subscribes   joint_states_topic   sensor_msgs/JointState    (/joint_states)
-    Publishes    pose_topic           geometry_msgs/PoseStamped (/lite6_fk/pose)
-
-    The published message is the pose of link_eef in link_base:
-        header.frame_id  BASE_FRAME
-        header.stamp     the stamp of the JointState it was computed from
-                         (copy it: fk_check matches the pose to the joint
-                         angles by this stamp)
-        pose.position    x, y, z in metres, from ^0_6 T
-        pose.orientation the rotation of ^0_6 T as a quaternion; use
-                         quaternion_from_matrix(), which is provided
-
-    The topic names are constructor arguments so that the tests can run the
-    node on private topics: use them, do not write the names again.
-    """
-
     def __init__(self, joint_states_topic='/joint_states', pose_topic='/lite6_fk/pose'):
         super().__init__('fk_node')
-        # TODO (LW1, Part C): create the publisher on pose_topic and the
-        # subscription on joint_states_topic (callback: self.on_joint_state).
-        raise NotImplementedError('FkNode.__init__ is not implemented yet')
+        self.pub = self.create_publisher(PoseStamped, pose_topic, 10)
+        self.sub = self.create_subscription(
+            JointState, joint_states_topic, self.on_joint_state, 10)
 
     def on_joint_state(self, msg):
-        """Called for every JointState: compute the pose and publish it."""
-        # TODO (LW1, Part C)
-        #   1. q = the angles of JOINT_NAMES, picked BY NAME from msg.name /
-        #      msg.position. The order is not promised and the message may
-        #      carry other joints: never use the index.
-        #   2. T = forward_kinematics(q)
-        #   3. fill a PoseStamped as described in the class docstring
-        #   4. publish it
-        # Keep it short and non-blocking: this runs inside the spin.
-        raise NotImplementedError('FkNode.on_joint_state is not implemented yet')
+        pos = dict(zip(msg.name, msg.position))
+        try:
+            q = [pos[n] for n in JOINT_NAMES]      # por nome, nunca por índice
+        except KeyError:
+            return                                  # mensagem sem as 6 juntas
+        T = forward_kinematics(q)
+        qx, qy, qz, qw = quaternion_from_matrix(T[:3, :3])
+
+        out = PoseStamped()
+        out.header.stamp = msg.header.stamp         # copiado do JointState
+        out.header.frame_id = BASE_FRAME
+        out.pose.position.x = float(T[0, 3])
+        out.pose.position.y = float(T[1, 3])
+        out.pose.position.z = float(T[2, 3])
+        out.pose.orientation.x = float(qx)
+        out.pose.orientation.y = float(qy)
+        out.pose.orientation.z = float(qz)
+        out.pose.orientation.w = float(qw)
+        self.pub.publish(out)
 
 
 # =============================================================================

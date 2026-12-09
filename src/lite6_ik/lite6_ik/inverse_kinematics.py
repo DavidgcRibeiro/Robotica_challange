@@ -60,113 +60,209 @@ BASE_FRAME = 'link_base'
 # =============================================================================
 # Part B - the maths
 # =============================================================================
+L1 = 0.2433
+L2 = 0.2000
+L3 = 0.0870
+L4 = 0.2276
+L5 = 0.0615
+
+
+def _wrap_to_pi(angle: float) -> float:
+    """Envolve um ângulo para o intervalo (-pi, pi]."""
+    wrapped = (angle + math.pi) % (2.0 * math.pi) - math.pi
+    if wrapped <= -math.pi:
+        wrapped += 2.0 * math.pi
+    return wrapped
+
+
+def _angle_diff(a: float, b: float) -> float:
+    """Menor diferença angular módulo 2*pi."""
+    return abs(_wrap_to_pi(a - b))
+
+
+def _rot_03(q1: float, q2: float, q3: float) -> np.ndarray:
+    """Obtém a matriz de rotação R_03 a partir do forward_kinematics do Labwork 1."""
+    frames = forward_kinematics([q1, q2, q3, 0.0, 0.0, 0.0], all_frames=True)
+    return frames[3][:3, :3]
+
+
 def inverse_kinematics(T_d) -> list:
-    """Every distinct joint vector that puts the end-effector at T_d.
+    """Devolve todas as soluções distintas para T_d segundo as convenções da Parte A."""
+    T_d = np.asarray(T_d, dtype=float)
+    R06 = T_d[:3, :3]
+    o6 = T_d[:3, 3]
 
-    The solution is closed-form, from the expressions of Part A: no iterative
-    or optimisation method.
+    # 1. Posição do centro do punho
+    p = o6 - L5 * R06[:, 2]
+    px, py, pz = float(p[0]), float(p[1]), float(p[2])
 
-    Args:
-        T_d: (4, 4) desired pose of {6} in {0}; translation in metres.
+    # 2. Candidatos para q1
+    if math.hypot(px, py) < 1e-9:
+        q1_candidates = [0.0]
+    else:
+        q1_base = math.atan2(py, px)
+        q1_candidates = [_wrap_to_pi(q1_base), _wrap_to_pi(q1_base + math.pi)]
 
-    Returns:
-        A list of (6,) float arrays, joint angles in radians, order
-        joint1..joint6, one array per distinct solution (in any order). The
-        empty list if T_d is out of the robot's reach.
+    raw_solutions = []
 
-    Conventions of Part A:
-        * every angle is in (-pi, pi]; the joint ranges JOINT_LIMITS are NOT
-          applied here: a solution outside them is still returned;
-        * two solutions in which no angle differs by more than TOL_SAME
-          (angles compared modulo 2 pi) are the same solution: only one of
-          them is returned;
-        * if the angle between the axes of joints 4 and 6 is smaller than
-          TOL_WRIST, those axes are aligned and every solution returned has
-          q4 = 0.
-    """
-    # TODO (LW2, Part B)
-    raise NotImplementedError('inverse_kinematics() is not implemented yet')
+    for q1 in q1_candidates:
+        c1, s1 = math.cos(q1), math.sin(q1)
+        P1 = c1 * px + s1 * py
+        P2 = pz - L1
+
+        # 3. Critério de alcance e candidatos para q3
+        K = (P1 * P1 + P2 * P2 - L2 * L2 - L3 * L3 - L4 * L4) / (2.0 * L2)
+        disc = L3 * L3 + L4 * L4 - K * K
+
+        # Tolerância para poses na fronteira do alcance (braço esticado/dobrado)
+        if disc < -1e-7:
+            continue
+        disc = max(0.0, disc)
+        sqrt_disc = math.sqrt(disc)
+
+        atan_l = math.atan2(L4, L3)
+        q3_candidates = [
+            _wrap_to_pi(atan_l + math.atan2(K, sqrt_disc)),
+            _wrap_to_pi(atan_l + math.atan2(K, -sqrt_disc)),
+        ]
+
+        for q3 in q3_candidates:
+            # 4. Cálculo de q2
+            s3, c3 = math.sin(q3), math.cos(q3)
+            A = L2 + L3 * s3 - L4 * c3
+            B = L3 * c3 + L4 * s3
+            q2 = _wrap_to_pi(math.atan2(P1, P2) - math.atan2(B, A))
+
+            # 5. Cálculo do punho esférico a partir de R_36 = R_03^T R_06
+            R03 = _rot_03(q1, q2, q3)
+            R36 = R03.T @ R06
+
+            m11, m13 = R36[0, 0], R36[0, 2]
+            m21, m22, m23 = R36[1, 0], R36[1, 1], R36[1, 2]
+            m31, m33 = R36[2, 0], R36[2, 2]
+
+            # Ângulo entre os eixos das juntas 4 e 6 (sin(theta5) = hypot(m13, m33), cos(theta5) = -m23)
+            s5_mag = math.hypot(m13, m33)
+            c5_val = -m23
+            wrist_angle = math.atan2(s5_mag, c5_val)
+
+            # Convenção: se ângulo < TOL_WRIST ou > pi - TOL_WRIST, eixos alinhados -> q4 = 0
+            if wrist_angle < TOL_WRIST or wrist_angle > (math.pi - TOL_WRIST):
+                q4 = 0.0
+                if c5_val >= 0.0:  # q5 ~ 0
+                    q5 = 0.0
+                    q6 = _wrap_to_pi(math.atan2(m31, m11))
+                else:              # q5 ~ pi
+                    q5 = math.pi
+                    q6 = _wrap_to_pi(math.atan2(m31, -m11)) # tinha q6 = -m31,-m11
+                raw_solutions.append(np.array([q1, q2, q3, q4, q5, q6], dtype=float))
+            else:
+                # Ramo s5 > 0
+                q5_pos = _wrap_to_pi(math.atan2(s5_mag, c5_val))
+                q4_pos = _wrap_to_pi(math.atan2(-m33, -m13))
+                q6_pos = _wrap_to_pi(math.atan2(m22, -m21))
+                raw_solutions.append(np.array([q1, q2, q3, q4_pos, q5_pos, q6_pos], dtype=float))
+
+                # Ramo s5 < 0
+                q5_neg = _wrap_to_pi(math.atan2(-s5_mag, c5_val))
+                q4_neg = _wrap_to_pi(math.atan2(m33, m13))
+                q6_neg = _wrap_to_pi(math.atan2(-m22, m21))
+                raw_solutions.append(np.array([q1, q2, q3, q4_neg, q5_neg, q6_neg], dtype=float))
+
+    # 6. Remoção de duplicados (diferença máxima < TOL_SAME módulo 2*pi)
+    unique_solutions = []
+    for sol in raw_solutions:
+        if not any(all(_angle_diff(sol[i], ex[i]) < TOL_SAME for i in range(6)) for ex in unique_solutions):
+            unique_solutions.append(sol)
+
+    return unique_solutions
 
 
 def select_solution(solutions, q_current):
-    """The solution that is executed, chosen among `solutions`.
+    """Seleciona a solução executável mais próxima de q_current."""
+    if not solutions:
+        return None
+    q_current = np.asarray(q_current, dtype=float)
+    two_pi = 2.0 * math.pi
 
-    Args:
-        solutions: list of (6,) joint vectors (rad), as inverse_kinematics()
-                   returns them. Their angles may be any real numbers: this
-                   function must not assume they are in (-pi, pi].
-        q_current: six joint angles (rad), the current configuration of the arm.
+    best_sol = None
+    best_dist = float('inf')
 
-    Returns:
-        A (6,) float array, the selected joint vector, or None if no solution
-        is executable (no solutions at all, or all discarded). The inputs are
-        not modified.
+    for sol in solutions:
+        adjusted = np.zeros(6, dtype=float)
+        possible = True
 
-    The rule is the one of Part A: in each solution, every angle q_i is
-    replaced by the value q_i + 2 pi k (k an integer) that lies inside the
-    range of joint i (JOINT_LIMITS) and is closest to q_current[i]; a solution
-    for which no such value exists is discarded. Among the solutions that
-    remain, the one at the smallest euclidean distance from q_current is
-    selected, and the returned vector is that solution with the replaced angles.
-    """
-    # TODO (LW2, Part B)
-    raise NotImplementedError('select_solution() is not implemented yet')
+        for i in range(6):
+            lo, hi = JOINT_LIMITS[i]
+            best_qi = None
+            best_diff = float('inf')
+
+            # Calcula o k central mais próximo de q_current[i] e testa vizinhos
+            k_center = round((q_current[i] - float(sol[i])) / two_pi)
+            for k in (k_center - 1, k_center, k_center + 1):
+                cand = float(sol[i]) + two_pi * k
+                if lo <= cand <= hi:
+                    diff = abs(cand - q_current[i])
+                    if diff < best_diff:
+                        best_diff = diff
+                        best_qi = cand
+
+            if best_qi is None:
+                possible = False
+                break
+            adjusted[i] = best_qi
+
+        if possible:
+            dist = float(np.linalg.norm(adjusted - q_current))
+            if dist < best_dist:
+                best_dist = dist
+                best_sol = adjusted
+
+    return best_sol
 
 
-# =============================================================================
-# Part B - the node
-# =============================================================================
 class IkNode(Node):
-    """Solves the inverse kinematics of every desired pose it receives.
-
-    Subscribes   target_topic         geometry_msgs/PoseStamped  (/lite6_ik/target)
-                 joint_states_topic   sensor_msgs/JointState     (/joint_states)
-    Publishes    solution_topic       sensor_msgs/JointState     (/lite6_ik/solution)
-
-    The target is the pose of link_eef in link_base (header.frame_id is
-    BASE_FRAME). For each target received, the node computes the solutions and
-    selects one from the latest joint angles received. If there is a selected
-    solution it publishes a JointState:
-        name             JOINT_NAMES
-        position         the selected solution, in the order of JOINT_NAMES
-        header.stamp     the stamp of the TARGET it answers (copy it:
-                         ik_check matches the solution to the target by it)
-    Otherwise it publishes nothing and logs why:
-        unreachable      the pose has no solution at all
-        out_of_range     it has solutions, but all of them were discarded
-
-    The topic names are constructor arguments so that the tests can run the
-    node on private topics: use them, do not write the names again.
-    """
+    """Nó ROS 2 para a cinemática inversa algébrica do Lite 6."""
 
     def __init__(self, target_topic='/lite6_ik/target', joint_states_topic='/joint_states',
                  solution_topic='/lite6_ik/solution'):
         super().__init__('ik_node')
-        # TODO (LW2, Part B): create the publisher on solution_topic and the
-        # two subscriptions (callbacks: self.on_joint_state, self.on_target).
-        raise NotImplementedError('IkNode.__init__ is not implemented yet')
+        self.q_latest = None
+        self.pub = self.create_publisher(JointState, solution_topic, 10)
+        self.sub_js = self.create_subscription(
+            JointState, joint_states_topic, self.on_joint_state, 10)
+        self.sub_target = self.create_subscription(
+            PoseStamped, target_topic, self.on_target, 10)
 
     def on_joint_state(self, msg):
-        """Called for every JointState: keep the latest joint angles."""
-        # TODO (LW2, Part B)
-        #   Pick the angles of JOINT_NAMES BY NAME from msg.name / msg.position:
-        #   the order is not promised and the message may carry other joints.
-        #   Store them; do nothing else here (this runs inside the spin, and
-        #   joint states arrive hundreds of times per second).
-        raise NotImplementedError('IkNode.on_joint_state is not implemented yet')
+        pos = dict(zip(msg.name, msg.position))
+        try:
+            self.q_latest = np.array([pos[n] for n in JOINT_NAMES], dtype=float)
+        except KeyError:
+            return
 
     def on_target(self, msg):
-        """Called for every desired pose: solve it and publish the solution."""
-        # TODO (LW2, Part B)
-        #   1. if no joint states have arrived yet, log a warning and return
-        #   2. T_d = transform_from_pose(msg)
-        #   3. compute the solutions and select one from the latest angles,
-        #      with the two functions above
-        #   4. if there is a selected solution publish the JointState described
-        #      in the class docstring; otherwise log unreachable or
-        #      out_of_range (and do not publish)
-        raise NotImplementedError('IkNode.on_target is not implemented yet')
+        if self.q_latest is None:
+            self.get_logger().warning('No joint states received yet; ignoring target.')
+            return
 
+        T_d = transform_from_pose(msg)
+        solutions = inverse_kinematics(T_d)
+
+        if not solutions:
+            self.get_logger().info('unreachable')
+            return
+
+        q_selected = select_solution(solutions, self.q_latest)
+        if q_selected is None:
+            self.get_logger().info('out_of_range')
+            return
+
+        out = JointState()
+        out.header.stamp = msg.header.stamp
+        out.name = list(JOINT_NAMES)
+        out.position = [float(v) for v in q_selected]
+        self.pub.publish(out)
 
 # =============================================================================
 # PROVIDED - DO NOT EDIT. Already implemented; nothing below is yours to change.
