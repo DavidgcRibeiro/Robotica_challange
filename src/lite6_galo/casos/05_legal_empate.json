@@ -1,0 +1,17 @@
+{
+  "descricao": "Última casa livre: tabuleiro cheio, empate.",
+  "X": [
+    "a3",
+    "c3",
+    "a2",
+    "b1"
+  ],
+  "O": [
+    "b3",
+    "b2",
+    "c2",
+    "a1"
+  ],
+  "jogada": "c1",
+  "esperado": "aceite"
+}

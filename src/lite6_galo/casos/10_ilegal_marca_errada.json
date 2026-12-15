@@ -1,0 +1,9 @@
+{
+  "descricao": "É a vez de O, não de X.",
+  "X": [
+    "b2"
+  ],
+  "O": [],
+  "jogada": "X a1",
+  "esperado": "recusado"
+}
