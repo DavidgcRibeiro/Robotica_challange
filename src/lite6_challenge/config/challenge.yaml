@@ -1,0 +1,51 @@
+# Final Challenge - parameters. Everything that may be tuned lives here, not in the code
+# (Challenge Sec. 8.2: v_pico, v_contacto, h_push and h_voo are adjusted during the session).
+# Lengths in metres, speeds in m/s, angles in radians.
+
+board:
+  squares: 8
+  square_size: 0.030          # Challenge Sec. 2: 8x8 squares of 30 mm (240 mm x 240 mm)
+  # Board frame (same as lite6_checkers): origin at the centre of the playing area, ON the
+  # playing surface; x from White's side to Black's side, y to White's left (a-file), z up.
+  # Square (file i, rank j), counted from 0: centre x = (j - 3.5)*s, y = (3.5 - i)*s.
+  #
+  # Nominal pose of the board frame in link_base: the Gazebo default of lite6_checkers
+  # (board centre 0.24 m in front of the base axis, surface 4 mm above the base origin).
+  # It is only the simulation default: on the real robot it is REPLACED by the registration
+  # (ros2 run lite6_challenge register_board), which writes a registration file.
+  nominal_T_base_tab:
+    xyz: [0.24, 0.0, 0.004]
+    yaw: 0.0                  # rotation of the board frame about the base z axis
+  # Squares to touch for the registration (FR-02 asks for at least 3) and the squares
+  # reserved to verify it (T-01: 4 squares NOT used in the fit, error < 4 mm).
+  # Spread them out: the fit is only as good as the baseline between them.
+  # ORDER MATTERS for the axes method: (origin, same rank = along the files, same file = along
+  # the ranks). a1->g1 runs along the files (board y), a1->a7 along the ranks (board x).
+  reference_squares: [a1, g1, a7]
+  check_squares: [h8, d4, e1, b6]
+  check_tolerance: 0.004
+
+tool:
+  tcp_offset: 0.0836          # m, flange (frame 6) to the tip of the closed fingers, along z6
+  yaw: 0.0                    # tool yaw about the board z axis (0 = tool x along board x)
+
+piece:                        # Challenge Sec. 2 / lite6_checkers
+  base_diameter: 0.024
+  base_height: 0.010
+  peg_diameter: 0.011
+  peg_height: 0.015
+  com_height: 0.008           # centre of mass above the board: a push has to stay below it
+
+heights:                      # tool-tip height above the playing surface
+  h_push: 0.005               # on the disc base, below the centre of mass (8 mm)
+  h_grasp: 0.017              # fingers around the peg (base 10 mm + 7 mm into the 15 mm peg)
+  h_wait: 0.050               # waiting / approach pose above a square
+  fly_clearance: 0.015        # PR-07: >= 10 mm required, 15 mm designed
+  # h_voo is derived, not typed: carried-piece bottom = h_voo - h_grasp has to clear the
+  # top of the captured piece (base + peg = 25 mm) by fly_clearance:
+  #   h_voo = h_grasp + (base_height + peg_height) + fly_clearance = 57 mm
+
+speeds:                       # FR-04 / Sec. 3.4: fast in transit, slow into contact
+  v_pico: 0.100
+  v_contacto: 0.020
+  v_desliz: 0.040

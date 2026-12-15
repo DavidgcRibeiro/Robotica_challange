@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>lite6_challenge</name>
+  <version>0.1.0</version>
+  <description>
+    Final Challenge (draughts with the UFACTORY Lite 6): configuration, board frame
+    and square poses, and the board registration from touched reference points.
+    Built on lite6_kinematics (LW1) and lite6_ik (LW2). Robotics (02000537), 2026/2027.
+  </description>
+  <maintainer email="cazevedo@ipn.pt">group</maintainer>
+  <license>MIT</license>
+
+  <exec_depend>lite6_kinematics</exec_depend>
+  <exec_depend>lite6_ik</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+  <test_depend>python3-pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>
