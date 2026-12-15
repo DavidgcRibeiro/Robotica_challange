@@ -10,6 +10,8 @@ import os
 import yaml
 from pathlib import Path
 from ament_index_python import get_package_share_directory
+from ament_index_python.packages import PackageNotFoundError
+from launch.actions import LogInfo
 from launch.launch_description_sources import load_python_launch_file_as_module
 from launch import LaunchDescription
 from launch.actions import IncludeLaunchDescription, DeclareLaunchArgument, RegisterEventHandler
@@ -21,6 +23,61 @@ from launch_ros.substitutions import FindPackageShare
 from launch.event_handlers import OnProcessExit, OnProcessStart
 from launch.actions import OpaqueFunction
 from uf_ros_lib.uf_robot_utils import get_xacro_content, generate_ros2_control_params_temp_file
+import re
+from tempfile import NamedTemporaryFile
+
+
+# --- Lab change: the Lite 6 gripper in Gazebo Harmonic (see LAB.md) -----------
+# Upstream xarm_ros2 (jazzy) loads the Lite gripper (add_gripper:=true) but cannot
+# move it in Gazebo Harmonic: xarm_controller ships no lite_gripper_controllers.yaml,
+# so lite_gripper_traj_controller has no type, and the URDF names the mimic plugin
+# of finger_joint2 in a way gz-sim does not accept. Both are fixed here, in the
+# robot_description, so the image's packages stay untouched.
+LITE_GRIPPER_MIMIC_PLUGIN = 'gz::sim::systems::GazeboMimicJointPlugin'
+# The upstream model's fingers close to a gap of about 4.8 mm and open to 22.6 mm (measured in
+# Gazebo); the lab's real gripper closes to a gap of about 21 mm (2026-12-11, fully closed, measured
+# from a photo) and holds 25 mm. Each finger is moved outwards by this much, so the simulated gap runs
+# from about 20.8 mm to 38.6 mm with the same 8.9 mm of travel per finger.
+LITE_GRIPPER_FINGER_SHIFT = 0.008   # m
+
+
+def lab_widen_lite_gripper(xml, shift=LITE_GRIPPER_FINGER_SHIFT):
+    """Move the origin of finger_joint1 by +shift and of finger_joint2 by -shift along y."""
+    def move(match):
+        x, y, z = (float(v) for v in match.group(3).split())
+        y += shift if match.group(2) == '1' else -shift
+        return '{}{} {} {}{}'.format(match.group(1), x, y, z, match.group(4))
+    pattern = r'(<joint name="[^"]*finger_joint([12])"(?:(?!</joint>).)*?<origin[^>]*?xyz=")([^"]+)(")'
+    xml, n = re.subn(pattern, move, xml, flags=re.S)
+    assert n == 2, 'lab_widen_lite_gripper: expected two finger joints, found {}'.format(n)
+    return xml
+
+
+def lab_fix_lite_gripper(xml):
+    if 'uflite_gripper_link' not in xml:
+        return xml
+    xml = re.sub(r'name="([^"]*)finger_joint2mimic_joint_plugin"',
+                 'name="{}"'.format(LITE_GRIPPER_MIMIC_PLUGIN), xml)
+    xml = lab_widen_lite_gripper(xml)
+    match = re.search(r'<parameters>([^<]+)</parameters>', xml)
+    if not match:
+        return xml
+    with open(match.group(1).strip(), 'r') as f:
+        params = yaml.safe_load(f)
+    # Found next to this launch file, not through the install space: with --symlink-install a
+    # git pull already brings the new launch code, and the config must not need a rebuild too.
+    gripper_yaml = os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', 'config', 'lite_gripper_controllers.yaml')
+    if not os.path.isfile(gripper_yaml):
+        gripper_yaml = os.path.join(get_package_share_directory('xarm_gazebo'), 'config', 'lite_gripper_controllers.yaml')
+    with open(gripper_yaml, 'r') as f:
+        gripper = yaml.safe_load(f)
+    params['controller_manager']['ros__parameters'].update(gripper['controller_manager']['ros__parameters'])
+    for name, value in gripper.items():
+        if name != 'controller_manager':
+            params[name] = value
+    with NamedTemporaryFile(mode='w', prefix='launch_params_', delete=False) as h:
+        yaml.dump(params, h, default_flow_style=False)
+    return xml.replace(match.group(0), '<parameters>{}</parameters>'.format(h.name))
 
     
 def launch_setup(context, *args, **kwargs):
@@ -132,6 +189,8 @@ def launch_setup(context, *args, **kwargs):
         moveit_config_dict = robot_description
     else:
         robot_description = {'robot_description': moveit_config_dict['robot_description']}
+    # Lab change: make the Lite gripper movable in Gazebo Harmonic (see lab_fix_lite_gripper)
+    robot_description = {'robot_description': lab_fix_lite_gripper(robot_description['robot_description'])}
 
     # robot state publisher node
     robot_state_publisher_node = Node(
@@ -167,8 +226,8 @@ def launch_setup(context, *args, **kwargs):
                 '-y', '-0.54' if robot_type.perform(context) == 'uf850' else '-0.5',
                 '-z', '1.021',
                 # LAB CHANGE (upstream: '1.571'). Upstream turns the robot to face +y, off the edge
-                # of the table. -1.571 turns it to face -y, onto the table, towards the checkerboard
-                # of lite6_checkers (centre 0.24 m in front of the base axis). See src/xarm_gazebo/LAB.md.
+                # of the table. -1.571 turns it to face -y, onto the table, towards the tic-tac-toe
+                # board of lite6_tictactoe (centre 0.24 m in front of the base axis). See src/xarm_gazebo/LAB.md.
                 '-Y', '-1.571',
                 # '-allow_renaming', 'true'
             ],
@@ -364,6 +423,15 @@ def launch_setup(context, *args, **kwargs):
                 on_start=gz_bridge,
             )
         ))
+        # Lab change: the tic-tac-toe board and its marks (package lite6_tictactoe). The upstream
+        # worlds are hard-coded, so they are spawned into the running one: the spawner waits for
+        # Gazebo, puts them in, and exits. spawn_board:=false leaves the table empty. See LAB.md.
+        if LaunchConfiguration('spawn_board', default='true').perform(context).lower() == 'true':
+            try:
+                get_package_share_directory('lite6_tictactoe')
+                nodes.append(Node(package='lite6_tictactoe', executable='spawn_board', output='screen'))
+            except PackageNotFoundError:
+                nodes.append(LogInfo(msg='lite6_tictactoe is not built: no tic-tac-toe board. Run  lab build  and open a new shell.'))
 
     if len(controller_nodes) > 0:
         nodes.append(RegisterEventHandler(

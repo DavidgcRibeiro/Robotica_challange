@@ -1,0 +1,18 @@
+# Lab addition (not in xarm_ros2): the controller of the Lite gripper in Gazebo.
+# Merged into the ros2_control parameters by launch/_robot_beside_table_gazebo.launch.py
+# when the robot is a Lite 6 with add_gripper:=true. finger_joint1 is the gap of
+# one finger: 0 = closed, 0.0089 m = open; finger_joint2 mirrors it (mimic).
+controller_manager:
+  ros__parameters:
+    lite_gripper_traj_controller:
+      type: joint_trajectory_controller/JointTrajectoryController
+
+lite_gripper_traj_controller:
+  ros__parameters:
+    command_interfaces:
+      - position
+    state_interfaces:
+      - position
+      - velocity
+    joints:
+      - finger_joint1

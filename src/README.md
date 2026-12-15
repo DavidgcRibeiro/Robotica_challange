@@ -37,6 +37,7 @@ lab build
 
 Your copy then shadows the image's, because the overlay is sourced last.
 
-This folder already carries one such overlay, of the package `xarm_gazebo` alone: it turns the
-simulated robot to face the checkerboard of `lite6_checkers`. `xarm_gazebo/LAB.md` says what
-differs from the image.
+This folder already carries two such overlays, of single packages. `xarm_gazebo` turns the
+simulated robot to face the tic-tac-toe board of `lite6_tictactoe` and spawns it, switches gravity on
+and fits the Lite gripper; `xarm_moveit_config` fits the gripper in `lab sim` too (`add_gripper:=false` gives the bare
+arm in both). Each one's `LAB.md` says what differs from the image.

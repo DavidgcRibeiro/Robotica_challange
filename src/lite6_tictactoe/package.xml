@@ -1,0 +1,21 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>lite6_tictactoe</name>
+  <version>0.1.0</version>
+  <description>
+    The tic-tac-toe board of the Robotics (02000537) challenge, 3 x 3 cells of 60 mm, and its X and
+    O marks, as Gazebo models and as printable STL files, and the node that puts them in the
+    simulation. 2026/2027.
+  </description>
+  <maintainer email="cazevedo@ipn.pt">cazevedo</maintainer>
+  <license>MIT</license>
+
+  <exec_depend>ament_index_python</exec_depend>
+
+  <test_depend>python3-pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+# Software License Agreement (BSD License)
+#
+# Copyright (c) 2021, UFACTORY, Inc.
+# All rights reserved.
+#
+# Author: Vinman <vinman.wen@ufactory.cc> <vinman.cub@gmail.com>
+
+from launch import LaunchDescription
+from launch.actions import IncludeLaunchDescription
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch_ros.substitutions import FindPackageShare
+
+
+def generate_launch_description():
+    hw_ns = LaunchConfiguration('hw_ns', default='ufactory')
+    # LAB CHANGE (upstream: no add_gripper here, so False): the Lite 6 gripper is fitted by
+    # default, as on the lab's arms. add_gripper:=false gives the bare arm. See LAB.md.
+    add_gripper = LaunchConfiguration('add_gripper', default=True)
+    
+    # robot moveit gazebo launch
+    # xarm_moveit_config/launch/_robot_moveit_gazebo.launch.py
+    robot_moveit_gazebo_launch = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(PathJoinSubstitution([FindPackageShare('xarm_moveit_config'), 'launch', '_robot_moveit_gazebo.launch.py'])),
+        launch_arguments={
+            'dof': '6',
+            'robot_type': 'lite',
+            'hw_ns': hw_ns,
+            'no_gui_ctrl': 'false',
+            'gz_type': 'gz',
+            'add_gripper': add_gripper,
+        }.items(),
+    )
+    
+    return LaunchDescription([
+        robot_moveit_gazebo_launch
+    ])

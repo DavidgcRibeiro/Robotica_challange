@@ -58,6 +58,7 @@ install(TARGETS gazebo_mimic_joint_plugin
 )
 
 install(DIRECTORY
+  config
   worlds
   launch
   DESTINATION share/${PROJECT_NAME}/

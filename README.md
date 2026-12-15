@@ -339,6 +339,8 @@ src/lite6_control/      worked example ROS 2 Python package
 src/lite6_kinematics/   Labwork 1: forward kinematics (template + checker)
 src/lite6_ik/           Labwork 2: algebraic inverse kinematics (template + checkers)
 src/lite6_velocity/     Labwork 3: velocity control along a circle (template)
+src/lite6_tictactoe/    Final Challenge: tic-tac-toe board and marks (Gazebo models, STL to print)
+archive/                kept, not built: lite6_checkers (the draughts board, until 2026-12-10)
 src/                    YOUR packages     (= ~/dev_ws/src)
 shared/                 files in and out  (= ~/shared)
 ```
