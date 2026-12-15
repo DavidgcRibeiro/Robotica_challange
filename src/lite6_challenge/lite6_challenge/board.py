@@ -5,15 +5,21 @@ Frames
 ------
     base  link_base, frame {0} of the Lite 6 (LW1).
     tab   the board frame: origin at the centre of the playing area, ON the playing surface;
-          x from White's side to Black's side, y to White's left (towards the a-file), z up.
-          Same convention as lite6_checkers, so a pose here is a pose in the Gazebo model.
+          x from the robot outwards, y to the robot's left (towards the a-file), z up.
+          Same convention as lite6_tictactoe, so a pose here is a pose in the Gazebo model.
 
     ^base_tab T  is the registration: it takes a point written in the board frame to the base.
 
-Squares
--------
-    (i, j) = (file, rank) counted from 0; 'a1' = (0, 0); a square is dark when i + j is even
-    (a1 is dark). Centre: x = (j - 3.5) s, y = (3.5 - i) s, in the board frame.
+Squares (cells)
+---------------
+    Tic-tac-toe, 3 x 3 cells of 60 mm. (i, j) = (file, rank) counted from 0; 'a1' = (0, 0),
+    'c3' = (2, 2), 'b2' the centre. Centre: x = (j - 1) s, y = (1 - i) s, in the board frame.
+
+Supply
+------
+    The marks start beside the board, on the table: x1..x5 in a row 140 mm to the robot's left
+    of the board centre line, o1..o4 the same on its right, 45 mm apart, centred on x = 0
+    (as spawn_board.py of lite6_tictactoe).
 
 Tool
 ----
@@ -28,15 +34,16 @@ import os
 import numpy as np
 import yaml
 
-FILES = 'abcdefgh'
+FILES = 'abc'
+RANKS = '123'
 
 
 # --------------------------------------------------------------------------- squares
 def parse_square(name):
-    """'a1' -> (0, 0), 'h8' -> (7, 7)."""
+    """'a1' -> (0, 0), 'c3' -> (2, 2)."""
     name = name.strip().lower()
-    if len(name) != 2 or name[0] not in FILES or name[1] not in '12345678':
-        raise ValueError(f'square {name!r} is not a1..h8')
+    if len(name) != 2 or name[0] not in FILES or name[1] not in RANKS:
+        raise ValueError(f'square {name!r} is not a1..c3')
     return FILES.index(name[0]), int(name[1]) - 1
 
 
@@ -44,19 +51,24 @@ def square_name(i, j):
     return f'{FILES[i]}{j + 1}'
 
 
-def is_dark(i, j):
-    return (i + j) % 2 == 0
+def all_squares():
+    """The 9 cells, 'a1', 'b1', 'c1', 'a2', ... 'c3'."""
+    return [square_name(i, j) for j in range(len(RANKS)) for i in range(len(FILES))]
 
 
-def dark_squares():
-    """The 32 squares the game is played on, as 'a1', 'c1', ..."""
-    return [square_name(i, j) for j in range(8) for i in range(8) if is_dark(i, j)]
-
-
-def square_center(i, j, square_size=0.030, squares=8):
+def square_center(i, j, square_size=0.060, squares=3):
     """Centre of square (i, j) in the board frame, on the playing surface: array [x, y, 0]."""
     half = (squares - 1) / 2.0
     return np.array([(j - half) * square_size, (half - i) * square_size, 0.0])
+
+
+def supply_places(offset_y=0.140, spacing=0.045, n_x=5, n_o=4):
+    """{'x1': array [x, y, 0], ..., 'o4': ...}: where the marks start, in the board frame."""
+    out = {}
+    for kind, n, side in (('x', n_x, +1), ('o', n_o, -1)):
+        for k in range(n):
+            out[f'{kind}{k + 1}'] = np.array([(k - (n - 1) / 2) * spacing, side * offset_y, 0.0])
+    return out
 
 
 # --------------------------------------------------------------------------- rotations
@@ -103,13 +115,13 @@ def fit_rigid(points_tab, points_base):
     return T, res
 
 
-def frame_from_three_points(squares, tips_base, square_size=0.030, squares_n=8):
+def frame_from_three_points(squares, tips_base, square_size=0.060, squares_n=3):
     """Board frame from three touched squares, by building the axes (ACT III, "Matrizes de
     ROTACAO": the columns of ^A_B R are the axes of {B} written in {A}).
 
         squares   (s0, s_file, s_rank): s0 is the origin square; s_file lies on the same RANK
                   as s0 (it runs along the files, the board y axis); s_rank on the same FILE
-                  (it runs along the ranks, the board x axis). Ex.: ('a1', 'g1', 'a7').
+                  (it runs along the ranks, the board x axis). Ex.: ('a1', 'c1', 'a3').
         tips_base the three tool-tip positions, in the base frame.
 
     X = unit(p_rank - p0) (with the sign of the board x direction), Y = unit(p_file - p0)
@@ -124,7 +136,7 @@ def frame_from_three_points(squares, tips_base, square_size=0.030, squares_n=8):
     dx, dy = cr - c0, cf - c0           # the same directions, written in the board frame
     if abs(dx[1]) > 1e-9 or abs(dy[0]) > 1e-9 or abs(dx[0]) < 1e-9 or abs(dy[1]) < 1e-9:
         raise ValueError('squares must be (origin, same rank / other file, same file / other rank), '
-                         "e.g. ('a1', 'g1', 'a7')")
+                         "e.g. ('a1', 'c1', 'a3')")
     sx, sy = np.sign(dx[0]), np.sign(dy[1])
     u, v = P[2] - P[0], P[1] - P[0]
     if min(np.linalg.norm(u), np.linalg.norm(v)) < 1e-3 or \
@@ -160,6 +172,9 @@ class Board:
         self.tool_yaw = float(cfg['tool'].get('yaw', 0.0))
         self.h = dict(cfg['heights'])
         self.piece = dict(cfg['piece'])
+        sup = cfg.get('supply', {})
+        self.supply = supply_places(float(sup.get('offset_y', 0.140)), float(sup.get('spacing', 0.045)),
+                                    int(sup.get('n_x', 5)), int(sup.get('n_o', 4)))
         self.registered = registered
         self.method = None
         if T_base_tab is None:
@@ -183,17 +198,22 @@ class Board:
     @property
     def h_voo(self):
         """Flight height of the tool tip (derived, see config/challenge.yaml): the carried piece
-        has to clear the top of the captured one by fly_clearance (PR-07, >= 10 mm)."""
-        return (self.h['h_grasp'] + self.piece['base_height'] + self.piece['peg_height']
-                + self.h['fly_clearance'])
+        has to clear the top of the marks already played (25 mm) by fly_clearance (PR-07, >= 10 mm)."""
+        return self.h['h_grasp'] + self.piece['height'] + self.h['fly_clearance']
 
     def height(self, name):
         return self.h_voo if name == 'h_voo' else float(self.h[name])
 
     # -- poses --------------------------------------------------------------
     def center_tab(self, square, h=0.0):
-        i, j = parse_square(square)
-        p = square_center(i, j, self.square_size, self.squares)
+        """Centre of a cell ('a1'..'c3') or of a supply place ('x1'..'x5', 'o1'..'o4'), h above
+        the table, in the board frame."""
+        name = square.strip().lower()
+        if name in self.supply:
+            p = self.supply[name].copy()
+        else:
+            i, j = parse_square(name)
+            p = square_center(i, j, self.square_size, self.squares)
         p[2] = h
         return p
 

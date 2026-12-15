@@ -9,9 +9,9 @@ Move the robot by hand / jog until the tip of the closed fingers touches the CEN
 
     touch a1      record the tip position (forward kinematics of /joint_states) on a1
     fit           board frame from the three reference squares of the config, built from the
-                  axes (origin, same rank, same file: a1, g1, a7); saves --out
+                  axes (origin, same rank, same file: a1, c1, a3); saves --out
     fit svd       least-squares fit over every square touched so far (>= 3); saves --out
-    check h8      with the registration fitted: tip-to-prediction error on h8 (T-01: < 4 mm)
+    check c3      with the registration fitted: tip-to-prediction error on c3 (T-01: < 4 mm)
     list          what has been recorded
     quit
 

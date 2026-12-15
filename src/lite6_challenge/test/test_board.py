@@ -9,28 +9,41 @@ from lite6_challenge import board as B
 CFG = pathlib.Path(__file__).resolve().parents[1] / 'config' / 'challenge.yaml'
 
 
-def test_square_names_and_colours():
-    assert B.parse_square('a1') == (0, 0) and B.parse_square('h8') == (7, 7)
-    assert B.is_dark(0, 0) and B.is_dark(7, 7) and not B.is_dark(7, 0)
-    d = B.dark_squares()
-    assert len(d) == 32 and 'a1' in d and 'h8' in d and 'h1' not in d
-    with pytest.raises(ValueError):
-        B.parse_square('i9')
+def test_square_names():
+    assert B.parse_square('a1') == (0, 0) and B.parse_square('c3') == (2, 2)
+    assert B.parse_square('B2') == (1, 1)
+    sq = B.all_squares()
+    assert len(sq) == 9 and sq[0] == 'a1' and sq[-1] == 'c3'
+    for bad in ('d1', 'a4', 'h8', 'a', 'a10'):
+        with pytest.raises(ValueError):
+            B.parse_square(bad)
 
 
-def test_centres_match_lite6_checkers():
-    # README of lite6_checkers: x = (j - 3.5) 0.03, y = (3.5 - i) 0.03
-    assert B.square_center(0, 0) == pytest.approx([-0.105, 0.105, 0.0])
-    assert B.square_center(7, 7) == pytest.approx([0.105, -0.105, 0.0])
-    # diagonal neighbours are 30 sqrt(2) = 42.4 mm apart (Challenge Sec. 2.1)
-    assert np.linalg.norm(B.square_center(1, 1) - B.square_center(0, 0)) == pytest.approx(0.03 * 2 ** 0.5)
+def test_centres_match_lite6_tictactoe():
+    # README of lite6_tictactoe: x = (j - 1) 0.06, y = (1 - i) 0.06
+    assert B.square_center(0, 0) == pytest.approx([-0.06, 0.06, 0.0])
+    assert B.square_center(1, 1) == pytest.approx([0.0, 0.0, 0.0])
+    assert B.square_center(2, 2) == pytest.approx([0.06, -0.06, 0.0])
+    # neighbouring cells are 60 mm apart
+    assert np.linalg.norm(B.square_center(1, 0) - B.square_center(0, 0)) == pytest.approx(0.06)
+
+
+def test_supply_places_match_spawn_board():
+    s = B.supply_places()
+    assert sorted(s) == ['o1', 'o2', 'o3', 'o4', 'x1', 'x2', 'x3', 'x4', 'x5']
+    assert s['x3'] == pytest.approx([0.0, 0.140, 0.0])                         # middle of 5
+    assert s['x1'] == pytest.approx([-0.090, 0.140, 0.0])
+    assert s['o1'] == pytest.approx([-0.0675, -0.140, 0.0])
+    assert s['o4'] == pytest.approx([0.0675, -0.140, 0.0])
+    b = B.Board.load(CFG)
+    assert b.point('x3') == pytest.approx([0.24, 0.140, -0.006])
 
 
 def test_fit_rigid_recovers_a_known_pose():
     rng = np.random.default_rng(1)
     T_true = B.transform(B.rot_z(0.4) @ np.array([[1, 0, 0], [0, np.cos(.1), -np.sin(.1)],
                                                   [0, np.sin(.1), np.cos(.1)]]), [0.3, -0.05, 0.02])
-    pts = np.array([B.square_center(*B.parse_square(s)) for s in ('a1', 'g1', 'a7', 'd4')])
+    pts = np.array([B.square_center(*B.parse_square(s)) for s in ('a1', 'c1', 'a3', 'b2')])
     meas = pts @ T_true[:3, :3].T + T_true[:3, 3]
     T, res = B.fit_rigid(pts, meas)
     assert T == pytest.approx(T_true, abs=1e-9) and res.max() < 1e-9
@@ -50,23 +63,22 @@ def test_fit_rigid_rejects_bad_input():
 
 def test_poses_in_the_base_frame():
     b = B.Board.load(CFG)
-    # nominal: board centre 0.24 m in front of the base, surface 4 mm above the base origin
-    assert b.point('a1') == pytest.approx([0.24 - 0.105, 0.105, 0.004])
-    T = b.tip_pose('d4', 0.05)
+    # nominal: board centre 0.24 m in front of the base, table 6 mm below the base origin
+    assert b.point('a1') == pytest.approx([0.24 - 0.06, 0.06, -0.006])
+    T = b.tip_pose('b2', 0.05)
     assert T[:3, :3] @ [0, 0, 1] == pytest.approx([0, 0, -1])                  # tool points down
     assert np.linalg.det(T[:3, :3]) == pytest.approx(1.0)
-    F = b.flange_pose('d4', 0.05)
+    F = b.flange_pose('b2', 0.05)
     assert F[2, 3] == pytest.approx(T[2, 3] + b.tcp_offset)                    # flange above the tip
     assert F[:2, 3] == pytest.approx(T[:2, 3])
 
 
 def test_flight_height_is_derived_and_clears_pr07():
     b = B.Board.load(CFG)
-    assert b.h_voo == pytest.approx(0.057)
+    assert b.h_voo == pytest.approx(0.051)
     carried_bottom = b.h_voo - b.h['h_grasp']
-    captured_top = b.piece['base_height'] + b.piece['peg_height']
-    assert carried_bottom - captured_top >= 0.010                              # PR-07 threshold
-    assert b.h['h_push'] < b.piece['com_height']                               # push below the CoM
+    assert carried_bottom - b.piece['height'] >= 0.010                         # PR-07
+    assert b.h['h_grasp'] - b.piece['x_bar_height'] >= 0.004                   # dedos acima das barras do X
 
 
 def test_register_then_check_with_a_rotated_board():
@@ -79,8 +91,8 @@ def test_register_then_check_with_a_rotated_board():
     for s in nominal.cfg['board']['check_squares']:
         assert nominal.check_error(s, truth.point(s)) < 1e-9
     # a tip 5 mm off the prediction fails the 4 mm acceptance of T-01
-    off = truth.point('h8') + [0.005, 0, 0]
-    assert nominal.check_error('h8', off) > nominal.cfg['board']['check_tolerance']
+    off = truth.point('c3') + [0.005, 0, 0]
+    assert nominal.check_error('c3', off) > nominal.cfg['board']['check_tolerance']
 
 
 def test_registration_file_round_trip(tmp_path):
@@ -103,7 +115,7 @@ def _truth():
 
 def test_axes_frame_recovers_the_pose_without_noise():
     truth = _truth()
-    ref = ('a1', 'g1', 'a7')
+    ref = ('a1', 'c1', 'a3')
     T, res = B.frame_from_three_points(ref, [truth.point(s) for s in ref])
     assert T == pytest.approx(truth.T_base_tab, abs=1e-9) and res.max() < 1e-9
     R = T[:3, :3]
@@ -112,17 +124,17 @@ def test_axes_frame_recovers_the_pose_without_noise():
 
 def test_axes_frame_orientation_convention():
     truth = _truth()
-    ref = ('a1', 'g1', 'a7')
+    ref = ('a1', 'c1', 'a3')
     T, _ = B.frame_from_three_points(ref, [truth.point(s) for s in ref])
     p = lambda s: T[:3, :3].T @ (truth.point(s) - T[:3, 3])        # square in the board frame
-    assert p('a7')[0] > p('a1')[0]            # x grows with the rank
-    assert p('g1')[1] < p('a1')[1]            # y decreases with the file
-    assert p('a1') == pytest.approx([-0.105, 0.105, 0.0])
+    assert p('a3')[0] > p('a1')[0]            # x grows with the rank
+    assert p('c1')[1] < p('a1')[1]            # y decreases with the file
+    assert p('a1') == pytest.approx([-0.06, 0.06, 0.0])
 
 
 def test_axes_frame_is_orthonormal_even_with_noisy_touches():
     truth = _truth()
-    ref = ('a1', 'g1', 'a7')
+    ref = ('a1', 'c1', 'a3')
     rng = np.random.default_rng(3)
     P = np.array([truth.point(s) for s in ref]) + rng.normal(0, 1e-3, (3, 3))
     T, _ = B.frame_from_three_points(ref, P)
@@ -132,21 +144,21 @@ def test_axes_frame_is_orthonormal_even_with_noisy_touches():
 
 def test_axes_frame_rejects_bad_input():
     truth = _truth()
-    good = [truth.point(s) for s in ('a1', 'g1', 'a7')]
+    good = [truth.point(s) for s in ('a1', 'c1', 'a3')]
     with pytest.raises(ValueError):
-        B.frame_from_three_points(('a1', 'g1', 'c3'), good)            # c3 is not on a1's file
+        B.frame_from_three_points(('a1', 'c1', 'b2'), good)            # b2 is not on a1's file
     with pytest.raises(ValueError):
-        B.frame_from_three_points(('a1', 'g1', 'a7'), [good[0], good[0] + [0.1, 0, 0], good[0] + [0.2, 0, 0]])
+        B.frame_from_three_points(('a1', 'c1', 'a3'), [good[0], good[0] + [0.1, 0, 0], good[0] + [0.2, 0, 0]])
 
 
 def test_axes_and_svd_meet_t01_with_realistic_noise():
     """0.5 mm of noise on every coordinate of every touch (the platform's repeatability). For the
     worst of the four check squares, 95 % of the trials are inside the 4 mm of T-01 with either
-    method, and the axes method is within 1.5x of the least-squares one (measured: median 1.3 mm
-    vs 1.1 mm, 95th percentile 2.7 vs 2.2). Run with -s to see the numbers."""
+    method, and the axes method is within 1.5x of the least-squares one (3x3 board, a1-c1-a3:
+    95th percentile 2.4 mm vs 1.8 mm). Run with -s to see the numbers."""
     truth = _truth()
     cfg = truth.cfg
-    ref, chk = ('a1', 'g1', 'a7'), cfg['board']['check_squares']
+    ref, chk = ('a1', 'c1', 'a3'), cfg['board']['check_squares']
     rng = np.random.default_rng(7)
     err = {'axes': [], 'svd': []}
     for _ in range(500):
@@ -164,10 +176,21 @@ def test_axes_and_svd_meet_t01_with_realistic_noise():
 
 def test_register_method_is_saved(tmp_path):
     b = B.Board.load(CFG)
-    ref = ('a1', 'g1', 'a7')
+    ref = ('a1', 'c1', 'a3')
     tips = [b.point(s) for s in ref]
     res = b.register(ref, tips)                       # default method: axes
     out = tmp_path / 'r.yaml'
     b.save_registration(out, ref, tips, res)
     import yaml
     assert yaml.safe_load(open(out))['method'] == 'axes'
+
+
+def test_goto_square_board_pose_from_the_gazebo_world():
+    from lite6_challenge.goto_square import board_in_base_from_world
+    # the default spawn of lite6_tictactoe is the nominal pose of the config
+    T = board_in_base_from_world(-0.2, -0.74, 1.015, -1.5708)
+    assert T[:3, 3] == pytest.approx([0.24, 0.0, -0.006], abs=1e-6)
+    # a moved board: 10 mm further, 10 mm to the robot's right, turned 0.0208 rad
+    T = board_in_base_from_world(-0.21, -0.75, 1.015, -1.55)
+    assert T[:3, 3] == pytest.approx([0.25, -0.01, -0.006], abs=1e-6)
+    assert np.arctan2(T[1, 0], T[0, 0]) == pytest.approx(-1.55 + np.pi / 2)

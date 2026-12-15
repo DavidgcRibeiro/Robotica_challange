@@ -20,6 +20,7 @@ setup(
     entry_points={
         'console_scripts': [
             'register_board = lite6_challenge.register_board:main',
+            'goto_square = lite6_challenge.goto_square:main',
         ],
     },
 )
