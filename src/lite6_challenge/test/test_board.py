@@ -64,7 +64,8 @@ def test_fit_rigid_rejects_bad_input():
 def test_poses_in_the_base_frame():
     b = B.Board.load(CFG)
     # nominal: board centre 0.24 m in front of the base, table 6 mm below the base origin
-    assert b.point('a1') == pytest.approx([0.24 - 0.06, 0.06, -0.006])
+    sq = b.square_size
+    assert b.point('a1') == pytest.approx([0.24 - sq, sq, -0.006])
     T = b.tip_pose('b2', 0.05)
     assert T[:3, :3] @ [0, 0, 1] == pytest.approx([0, 0, -1])                  # tool points down
     assert np.linalg.det(T[:3, :3]) == pytest.approx(1.0)
@@ -116,7 +117,7 @@ def _truth():
 def test_axes_frame_recovers_the_pose_without_noise():
     truth = _truth()
     ref = ('a1', 'c1', 'a3')
-    T, res = B.frame_from_three_points(ref, [truth.point(s) for s in ref])
+    T, res = B.frame_from_three_points(ref, [truth.point(s) for s in ref], truth.square_size)
     assert T == pytest.approx(truth.T_base_tab, abs=1e-9) and res.max() < 1e-9
     R = T[:3, :3]
     assert R.T @ R == pytest.approx(np.eye(3), abs=1e-12) and np.linalg.det(R) == pytest.approx(1.0)
@@ -125,11 +126,12 @@ def test_axes_frame_recovers_the_pose_without_noise():
 def test_axes_frame_orientation_convention():
     truth = _truth()
     ref = ('a1', 'c1', 'a3')
-    T, _ = B.frame_from_three_points(ref, [truth.point(s) for s in ref])
+    T, _ = B.frame_from_three_points(ref, [truth.point(s) for s in ref], truth.square_size)
     p = lambda s: T[:3, :3].T @ (truth.point(s) - T[:3, 3])        # square in the board frame
     assert p('a3')[0] > p('a1')[0]            # x grows with the rank
     assert p('c1')[1] < p('a1')[1]            # y decreases with the file
-    assert p('a1') == pytest.approx([-0.06, 0.06, 0.0])
+    sq = truth.square_size
+    assert p('a1') == pytest.approx([-sq, sq, 0.0])
 
 
 def test_axes_frame_is_orthonormal_even_with_noisy_touches():
@@ -137,7 +139,7 @@ def test_axes_frame_is_orthonormal_even_with_noisy_touches():
     ref = ('a1', 'c1', 'a3')
     rng = np.random.default_rng(3)
     P = np.array([truth.point(s) for s in ref]) + rng.normal(0, 1e-3, (3, 3))
-    T, _ = B.frame_from_three_points(ref, P)
+    T, _ = B.frame_from_three_points(ref, P, truth.square_size)
     R = T[:3, :3]
     assert R.T @ R == pytest.approx(np.eye(3), abs=1e-12) and np.linalg.det(R) == pytest.approx(1.0)
 
@@ -146,7 +148,7 @@ def test_axes_frame_rejects_bad_input():
     truth = _truth()
     good = [truth.point(s) for s in ('a1', 'c1', 'a3')]
     with pytest.raises(ValueError):
-        B.frame_from_three_points(('a1', 'c1', 'b2'), good)            # b2 is not on a1's file
+        B.frame_from_three_points(('a1', 'c1', 'b2'), good, truth.square_size)            # b2 is not on a1's file
     with pytest.raises(ValueError):
         B.frame_from_three_points(('a1', 'c1', 'a3'), [good[0], good[0] + [0.1, 0, 0], good[0] + [0.2, 0, 0]])
 
