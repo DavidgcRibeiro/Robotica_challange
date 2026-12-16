@@ -1,0 +1,7 @@
+{
+  "descricao": "Casa fora do tabuleiro 3x3.",
+  "X": [],
+  "O": [],
+  "jogada": "d4",
+  "esperado": "recusado"
+}

@@ -1,0 +1,9 @@
+{
+  "descricao": "Depois de um X, joga O.",
+  "X": [
+    "b2"
+  ],
+  "O": [],
+  "jogada": "a1",
+  "esperado": "aceite"
+}

@@ -1,0 +1,9 @@
+{
+  "descricao": "A jogada pode trazer a marca, se for a de quem tem a vez.",
+  "X": [
+    "b2"
+  ],
+  "O": [],
+  "jogada": "O c3",
+  "esperado": "aceite"
+}

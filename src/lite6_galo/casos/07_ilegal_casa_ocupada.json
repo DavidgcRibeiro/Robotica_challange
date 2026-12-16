@@ -1,0 +1,9 @@
+{
+  "descricao": "Casa já ocupada.",
+  "X": [
+    "b2"
+  ],
+  "O": [],
+  "jogada": "b2",
+  "esperado": "recusado"
+}

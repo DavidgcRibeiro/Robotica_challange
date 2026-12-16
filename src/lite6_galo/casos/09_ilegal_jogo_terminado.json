@@ -1,0 +1,14 @@
+{
+  "descricao": "X já ganhou: não há mais jogadas.",
+  "X": [
+    "a1",
+    "b1",
+    "c1"
+  ],
+  "O": [
+    "a2",
+    "b2"
+  ],
+  "jogada": "c3",
+  "esperado": "recusado"
+}

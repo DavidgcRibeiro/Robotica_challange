@@ -1,0 +1,13 @@
+{
+  "descricao": "X completa a fila 1 e ganha.",
+  "X": [
+    "a1",
+    "b1"
+  ],
+  "O": [
+    "a2",
+    "b2"
+  ],
+  "jogada": "c1",
+  "esperado": "aceite"
+}
