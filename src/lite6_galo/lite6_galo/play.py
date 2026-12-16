@@ -182,13 +182,16 @@ def estado_dos_argumentos(args) -> dict | None:
 
 
 def criar_executor(args) -> Executor:
-    """Ponto de ligação ao robô. Quando o executor do David existir:
-        if args.robo:
-            from <pacote_do_david> import ExecutorRobo
-            return ExecutorRobo(...)
+    """Ponto de ligação ao robô: com --robo, o executor do lite6_challenge (David).
+
+    --registo-tabuleiro FICH   registo do tabuleiro (register_board); sem ele, a pose nominal
+                               do challenge.yaml (a do Gazebo)
+    --garra sim|real|nenhuma   Gazebo (lab sim-lite), robô real (lab real), ou sem garra
     """
     if args.robo:
-        raise SystemExit('o executor do robô ainda não existe: corre sem --robo')
+        from lite6_challenge.executor import ExecutorRobo
+        garra = {'nenhuma': 'none'}.get(args.garra, args.garra)
+        return ExecutorRobo(registration=args.registo_tabuleiro, gripper=garra)
     return ExecutorSimulado()
 
 
@@ -457,7 +460,12 @@ def construir_parser() -> argparse.ArgumentParser:
                    help='devolve todas as marcas do estado dado à reserva e termina')
     p.add_argument('--logs', default='logs', help='pasta dos registos (por defeito: logs)')
     p.add_argument('--sem-registo', action='store_true', help='não escreve registo')
-    p.add_argument('--robo', action='store_true', help='executa no robô (ainda não ligado)')
+    p.add_argument('--robo', action='store_true',
+                   help='executa no robô (Gazebo ou real), com o executor do lite6_challenge')
+    p.add_argument('--registo-tabuleiro', default=None, metavar='FICH',
+                   help='com --robo: registo do tabuleiro (register_board); sem ele, a pose nominal')
+    p.add_argument('--garra', default='sim', choices=('sim', 'real', 'nenhuma'),
+                   help='com --robo: garra do Gazebo (sim), do robô real (real) ou nenhuma')
     return p
 
 

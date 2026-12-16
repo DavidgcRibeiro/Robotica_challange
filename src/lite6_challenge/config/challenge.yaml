@@ -47,3 +47,14 @@ heights:                      # altura da PONTA DOS DEDOS acima da mesa
 speeds:
   v_pico: 0.100
   v_contacto: 0.020
+
+home:                         # pose de repouso (FR-01), no referencial do tabuleiro: ponta dos dedos
+  x: -0.10                    # 10 cm do centro do tabuleiro para o lado do robo (fora da grelha)
+  y: 0.0
+  h: 0.150                    # 15 cm acima da mesa
+
+gripper:                      # garra Lite (executor.py)
+  open: 0.0089                # finger_joint1 aberto (Gazebo, xarm_gazebo/LAB.md)
+  closed: 0.0                 # fechado
+  grasp_min: 0.0012           # fechado numa marca fica a 2-3 mm; abaixo disto fechou no vazio
+  time: 1.0                   # s para abrir ou fechar

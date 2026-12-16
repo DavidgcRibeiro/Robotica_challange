@@ -23,6 +23,7 @@ setup(
         'console_scripts': [
             'play = lite6_galo.play:main',
             'run_casos = lite6_galo.run_casos:main',
+            'gui = lite6_galo.gui:main',
         ],
     },
 )
