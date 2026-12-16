@@ -173,3 +173,119 @@ def test_arrumar_pela_linha_de_comandos(capsys):
     assert play.main(['--arrumar', '--sem-registo']) == 0                     # vazio: nada a fazer
     saida = capsys.readouterr().out
     assert 'recolher O: pegar em c3 -> pousar em o1' in saida and 'Nada a arrumar' in saida
+
+
+# --------------------------------------------------------------------------- modo 1: robô contra pessoa
+
+def _sessao(comandos, executor, **kw):
+    """Sem pausa antes do robô (espera=0), salvo se o teste pedir outra."""
+    it = iter(comandos)
+    kw.setdefault('espera', 0)
+    return play.interativo(Tabuleiro(), executor, SessionLog(None),
+                           entrada=lambda _: next(it), **kw)
+
+
+def test_modo_1_pessoa_X_robo_O(capsys):
+    robo = ExecutorEspiao()
+    # pessoa X: a1; robô responde b2 (centro); pessoa c3; robô defende num lado; ...
+    final = _sessao(['X', 'a1', 'b2', 'c3', 'sair'], robo, modo=1)
+    saida = capsys.readouterr().out
+    assert 'Tu és X, o robô é O' in saida
+    assert 'Robô (O) joga: b2' in saida
+    assert 'X em a1  (posta à mão)' in saida
+    assert 'RECUSADA: b2 está ocupada' in saida                     # a pessoa tentou b2
+    # o executor só recebeu as jogadas do robô, nunca as da pessoa
+    assert all(p[0].marca == O for p in robo.planos) and len(robo.planos) == 2
+    assert final.contar(X) == 2 and final.contar(O) == 2
+
+
+def test_modo_1_robo_X_comeca(capsys):
+    robo = ExecutorEspiao()
+    final = _sessao(['O', 'sair'], robo, modo=1)
+    assert 'Robô (X) joga: b2' in capsys.readouterr().out
+    assert final.casas == {'b2': X} and robo.planos[0][0].origem == 'x1'
+
+
+def test_modo_1_robo_ganha_se_a_pessoa_errar(capsys):
+    # pessoa X joga a1, b1 (sem bloquear); robô O fecha a diagonal ou a coluna
+    final = _sessao(['X', 'a1', 'a2', 'c2', 'sair'], ExecutorSimulado(), modo=1)
+    saida = capsys.readouterr().out
+    assert 'A peça O ganhou!' in saida and final.vencedor() == O
+
+
+def test_modo_1_arrumar_pergunta_outra_vez(capsys):
+    final = _sessao(['X', 'a1', 'arrumar', 'O', 'sair'], ExecutorSimulado(), modo=1)
+    saida = capsys.readouterr().out
+    assert saida.count('Queres ser X') == 0              # a pergunta vai no prompt, não no print
+    assert 'Tu és O, o robô é X' in saida
+    assert final.casas == {'b2': X}                      # jogo novo: o robô (X) já abriu
+
+
+def test_modo_1_robo_nao_consegue_fica_parado(capsys):
+    final = _sessao(['O', 'a1', 'sair'], ExecutorQueFalha(moveu=False), modo=1)
+    saida = capsys.readouterr().out
+    assert 'O robô não conseguiu jogar' in saida
+    assert final.casas == {}                             # nada mudou e a pessoa não jogou
+
+
+def test_modo_2_continua_igual(capsys):
+    robo = ExecutorEspiao()
+    final = _sessao(['b2', 'a1', 'sair'], robo, modo=2)
+    assert final.casas == {'b2': X, 'a1': O} and len(robo.planos) == 2
+    assert 'Queres ser' not in capsys.readouterr().out
+
+
+def test_menu_do_modo(capsys):
+    respostas = iter(['3', '1'])
+    assert play.perguntar_modo(lambda _: next(respostas)) == 1
+    assert 'Escreve 1 ou 2' in capsys.readouterr().out
+    assert play.perguntar_modo(lambda _: 'sair') is None
+
+
+def test_modo_pela_linha_de_comandos(monkeypatch, capsys):
+    respostas = iter(['b2', '', 'sair'])        # Enter: confirma a jogada do robô
+    monkeypatch.setattr('builtins.input', lambda _: next(respostas))
+    assert play.main(['--modo', '1', '--pessoa', 'x', '--sem-registo']) == 0
+    saida = capsys.readouterr().out
+    assert 'OK  O em a1' in saida
+
+
+# --------------------------------------------------------------------------- pausa antes do robô
+
+def test_por_defeito_pede_enter_antes_do_robo():
+    robo, perguntas = ExecutorEspiao(), []
+    respostas = iter(['a1', '', 'sair'])
+
+    def entrada(pergunta):
+        perguntas.append(pergunta)
+        return next(respostas)
+    play.interativo(Tabuleiro(), robo, SessionLog(None), entrada=entrada, modo=1, pessoa=X)
+    assert 'Robô (O) vai jogar b2. Tira as mãos do tabuleiro e carrega em Enter > ' in perguntas
+    assert len(robo.planos) == 1                         # só jogou depois do Enter
+
+
+def test_sem_enter_o_robo_nao_joga(capsys):
+    robo = ExecutorEspiao()
+    # em vez de Enter: um comando (mostrar) e uma casa (c3): o robô não se mexe
+    final = _sessao(['a1', 'mostrar', 'c3', 'sair'], robo, modo=1, pessoa=X, espera=None)
+    saida = capsys.readouterr().out
+    assert robo.planos == [] and final.casas == {'a1': X}
+    assert 'É a vez do robô' in saida
+
+
+def test_contagem_antes_do_robo(monkeypatch, capsys):
+    pausas = []
+    monkeypatch.setattr(play, 'dormir', pausas.append)
+    robo = ExecutorEspiao()
+    _sessao(['a1', 'sair'], robo, modo=1, pessoa=X, espera=3)
+    assert pausas == [1, 1, 1] and len(robo.planos) == 1
+    assert 'Mãos fora do tabuleiro! 3... 2... 1...' in capsys.readouterr().out
+
+
+def test_ctrl_c_na_contagem_passa_a_pedir_enter(monkeypatch, capsys):
+    def interromper(_):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(play, 'dormir', interromper)
+    robo = ExecutorEspiao()
+    _sessao(['a1', 'sair'], robo, modo=1, pessoa=X, espera=3)   # 'sair' em vez do Enter
+    assert robo.planos == [] and 'cancelado' in capsys.readouterr().out

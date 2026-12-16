@@ -8,15 +8,37 @@ Tudo aqui é Python puro: corre sem ROS, sem Gazebo e sem robô.
 |---|---|
 | `lite6_galo/rules.py` | Regras: vez, casas livres, vitória, empate, validação com motivo |
 | `lite6_galo/plan.py` | Jogada → plano físico (`colocar`), arrumação (`recolher`) e o contrato `Executor` para o robô |
-| `lite6_galo/play.py` | Interface de linha de comandos (interativa e de uma só jogada) |
+| `lite6_galo/play.py` | Interface de linha de comandos (interativa, com os dois modos, e de uma só jogada) |
+| `lite6_galo/ia.py` | Modo 1: a jogada do robô (minimax) |
 | `lite6_galo/session_log.py` | Registo da sessão em JSON Lines (FR-10) |
 | `lite6_galo/run_casos.py` | Corre os casos de `casos/` pela interface |
 | `casos/*.json` | 10 casos: 6 jogadas legais, 4 ilegais |
 
-## O jogo
+## Os dois modos
 
-- O robô **não escolhe jogadas**: põe a marca de quem tem a vez na casa que o utilizador escreve,
-  para X e para O (joga contra si mesmo).
+Ao arrancar, o `play` pergunta o modo (ou `--modo 1` / `--modo 2`):
+
+| | Modo 1: robô contra pessoa | Modo 2: o robô executa as duas marcas |
+|---|---|---|
+| Quem escolhe as jogadas | a pessoa as dela; o **robô as dele** (minimax) | o utilizador escreve todas |
+| Quem põe as marcas | a pessoa as dela **à mão**; o robô as dele | o robô todas |
+| Pergunta no início | "Queres ser X (começas) ou O?" (ou `--pessoa X`) | — |
+| Executor chamado | só nas jogadas do robô | em todas as jogadas |
+
+No modo 1 a pessoa põe a marca no tabuleiro e depois escreve a casa; a jogada é validada igual
+(uma jogada ilegal é recusada) e fica no registo com `quem: pessoa` e `manual: true`. A seguir o
+robô joga sozinho. O minimax nunca perde: ganha se a pessoa errar, senão empata; entre jogadas
+igualmente boas prefere o centro, depois os cantos, depois os lados (sempre a mesma escolha).
+Se o robô não conseguir jogar, o jogo fica `[PARADO]` até `novo`, `arrumar` ou `carregar`.
+
+**Pausa de segurança (modo 1).** Antes de cada jogada do robô o programa diz que casa vai jogar
+e pede para tirar as mãos do tabuleiro e carregar em Enter: o robô só se mexe depois disso.
+Se em vez de Enter se escrever um comando (`mostrar`, `arrumar`, `sair`, ...), o robô não joga.
+Com `--espera N` faz em vez disso uma contagem de N segundos (Ctrl+C durante a contagem volta a
+pedir o Enter); `--espera 0` não espera, só para testes em simulação.
+Depois de `novo` ou `arrumar`, o modo 1 pergunta outra vez que marca a pessoa quer.
+
+## O jogo
 - X começa; X e O alternam; só em casas vazias.
 - 3 em linha (fila, coluna ou diagonal) ganha; 9 casas cheias sem vencedor é empate.
 - Depois do fim não se aceitam jogadas.
@@ -46,8 +68,11 @@ jogada; nos casos de teste, `"esperado"`.
 ## Utilização
 
 ```bash
-ros2 run lite6_galo play                          # interativo, tabuleiro vazio
-ros2 run lite6_galo play --estado posicao.json     # interativo, posição dada
+ros2 run lite6_galo play                          # interativo: pergunta o modo
+ros2 run lite6_galo play --modo 1 --pessoa X      # robô contra pessoa, a pessoa é X
+ros2 run lite6_galo play --modo 1 --espera 3      # contagem de 3 s em vez do Enter
+ros2 run lite6_galo play --modo 2                 # o robô executa as duas marcas
+ros2 run lite6_galo play --modo 2 --estado posicao.json   # posição dada
 ros2 run lite6_galo play --X a1,b2 --O c3 --jogada a3   # uma só jogada
 ros2 run lite6_galo play --X a1,b2 --O c3 --arrumar     # devolve as marcas à reserva
 ros2 run lite6_galo run_casos                      # os 10 casos

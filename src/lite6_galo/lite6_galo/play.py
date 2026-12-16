@@ -1,11 +1,22 @@
 """Interface do jogo do galo por linha de comandos (FR-08).
 
-O robô não escolhe jogadas: põe a marca de quem tem a vez na casa que o
-utilizador escreve, para X e para O.
+Dois modos de jogo (pergunta-se ao arrancar, ou --modo 1 / --modo 2):
+
+  1  robô contra pessoa: a pessoa escolhe se é X (começa) ou O, põe as marcas
+     dela À MÃO e escreve a casa; na vez do robô, ele escolhe a melhor jogada
+     (minimax, ia.py) e coloca a marca dele.
+  2  o robô executa as jogadas das duas marcas: o utilizador escreve a casa
+     e o robô põe lá a marca de quem tem a vez.
 
 Modo interativo:
-    ros2 run lite6_galo play                         # tabuleiro vazio
-    ros2 run lite6_galo play --estado posicao.json   # posição dada
+    ros2 run lite6_galo play                         # pergunta o modo; tabuleiro vazio
+    ros2 run lite6_galo play --modo 1 --pessoa X     # robô contra pessoa, a pessoa é X
+    ros2 run lite6_galo play --modo 2 --estado posicao.json
+
+Segurança no modo 1: antes de cada jogada do robô o programa pede para tirar as
+mãos do tabuleiro e carregar em Enter. Com --espera N faz antes uma contagem de
+N segundos (Ctrl+C durante a contagem volta a pedir o Enter); --espera 0 não
+espera (só para testes em simulação).
 
 Modo de uma só jogada (testes, scripts):
     ros2 run lite6_galo play --estado caso.json --jogada b2
@@ -27,16 +38,19 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from lite6_galo.plan import (Executor, ExecutorSimulado, Passo, Resultado, planear,
                              planear_arrumacao)
-from lite6_galo.rules import Jogada, JogadaRecusada, Tabuleiro
+from lite6_galo.ia import melhor_jogada
+from lite6_galo.rules import MARCAS, Jogada, JogadaRecusada, Tabuleiro, outra
 from lite6_galo.session_log import SessionLog
 
 AJUDA = """\
 Jogada:   escreve a casa (a1 .. c3), por exemplo b2. A marca é a de quem tem a vez.
+          No modo 1, põe primeiro a tua marca no tabuleiro e depois escreve a casa.
 Comandos:
   legais            casas livres onde se pode jogar
   mostrar           desenha o tabuleiro
@@ -62,15 +76,27 @@ class Desfecho:
 
 
 def processar_jogada(tab: Tabuleiro, texto: str, executor: Executor,
-                     log: SessionLog) -> Desfecho:
+                     log: SessionLog, quem: str = 'operador', manual: bool = False) -> Desfecho:
     """Valida -> planeia -> executa -> atualiza. Uma jogada ilegal NUNCA chega
-    ao executor, por isso o robô não se mexe (FR-08)."""
-    registo = {'texto': texto, 'vez': tab.vez, 'estado_antes': tab.para_dict()}
+    ao executor, por isso o robô não se mexe (FR-08).
+
+    quem:    'operador' (modo 2), 'pessoa' ou 'robô' (modo 1); só para o registo
+    manual:  a marca já foi posta À MÃO pela pessoa (modo 1): valida-se e
+             atualiza-se o tabuleiro, sem plano e sem chamar o executor
+    """
+    registo = {'texto': texto, 'quem': quem, 'vez': tab.vez, 'estado_antes': tab.para_dict()}
     try:
         jogada = tab.validar(texto)
     except JogadaRecusada as e:
         log.registar('jogada', **registo, aceite=False, motivo=e.motivo)
         return Desfecho(False, e.motivo, tabuleiro=tab)
+
+    if manual:
+        novo = tab.aplicar(jogada)
+        log.registar('jogada', **registo, aceite=True, motivo='', jogada=str(jogada),
+                     manual=True, plano=[], resultado=None, estado_depois=novo.para_dict(),
+                     incerto=False, fim=novo.resultado())
+        return Desfecho(True, '', jogada, [], None, novo)
 
     plano = planear(tab, jogada)
     resultado = executor.executar(plano)
@@ -170,7 +196,7 @@ def criar_executor(args) -> Executor:
 
 def mostrar_desfecho(d: Desfecho, executor: Executor):
     if d.aceite:
-        print(f'OK  {d.jogada}  ({executor.nome})')
+        print(f'OK  {d.jogada}  ({executor.nome if d.plano else "posta à mão"})')
         for i, passo in enumerate(d.plano, 1):
             print(f'   {i}. {passo}')
         fim = d.tabuleiro.mensagem_fim()
@@ -202,26 +228,133 @@ AVISO_NOVO = ('Jogo novo. Antes de continuar, retira as marcas do tabuleiro e re
               'reserva (x1..x5, o1..o4): o robô assume que o tabuleiro está vazio.')
 
 
-def _prompt(tab: Tabuleiro, incerto: bool) -> str:
+MENU_MODO = """Escolhe o modo:
+  1 - robô contra pessoa (o robô escolhe as jogadas dele)
+  2 - o robô executa as jogadas das duas marcas (tu escreves todas as casas)"""
+PARADO = 'O robô não conseguiu jogar: usa "novo", "arrumar" ou "carregar F.json".'
+VEZ_DO_ROBO = 'É a vez do robô: carrega só em Enter para ele jogar (ou escreve um comando).'
+dormir = time.sleep           # substituído nos testes
+
+
+def antes_do_robo(tab: Tabuleiro, casa: str, entrada, espera: int | None) -> str | None:
+    """Pausa de segurança antes de o robô se mexer (modo 1).
+
+    espera None: pede Enter.  espera N > 0: contagem de N segundos (Ctrl+C
+    durante a contagem passa a pedir Enter).  espera 0: não espera.
+    Devolve '' para o robô jogar, o texto escrito se a pessoa escreveu outra
+    coisa em vez de Enter (tratado como comando; o robô não joga), ou None
+    para terminar (fim da entrada).
+    """
+    aviso = f'Robô ({tab.vez}) vai jogar {casa}.'
+    if espera == 0:
+        print(f'Robô ({tab.vez}) joga: {casa}')
+        return ''
+    if espera:
+        try:
+            print(f'{aviso} Mãos fora do tabuleiro!', end=' ', flush=True)
+            for n in range(espera, 0, -1):
+                print(f'{n}...', end=' ', flush=True)
+                dormir(1)
+            print()
+            return ''
+        except KeyboardInterrupt:
+            print('cancelado.')
+    try:
+        return entrada(f'{aviso} Tira as mãos do tabuleiro e carrega em Enter > ').strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+
+
+def perguntar_modo(entrada=None) -> int | None:
+    entrada = entrada or input
+    print(MENU_MODO)
+    while True:
+        resposta = entrada('modo [1/2] > ').strip().lower()
+        if resposta in ('1', '2'):
+            return int(resposta)
+        if resposta == 'sair':
+            return None
+        print('Escreve 1 ou 2 (ou "sair").')
+
+
+def perguntar_marca(entrada=None) -> str | None:
+    """Modo 1: a marca da pessoa. X começa."""
+    entrada = entrada or input
+    while True:
+        resposta = entrada('Queres ser X (começas) ou O? [X/O] > ').strip().upper()
+        if resposta in MARCAS:
+            print(f'Tu és {resposta}, o robô é {outra(resposta)}. '
+                  'Põe as tuas marcas à mão e escreve a casa onde as puseste.')
+            return resposta
+        if resposta == 'SAIR':
+            return None
+        print('Escreve X ou O (ou "sair").')
+
+
+def _prompt(tab: Tabuleiro, incerto: bool, pessoa: str | None = None,
+            parado: bool = False) -> str:
     if incerto:
         return '[INCERTO] > '
-    return '[FIM] > ' if tab.terminado() else f'[{tab.vez}] > '
+    if parado:
+        return '[PARADO] > '
+    if tab.terminado():
+        return '[FIM] > '
+    return f'[{tab.vez}, tu] > ' if pessoa else f'[{tab.vez}] > '
 
 
-def interativo(tab: Tabuleiro, executor: Executor, log: SessionLog, entrada=input):
+def interativo(tab: Tabuleiro, executor: Executor, log: SessionLog, entrada=None,
+               modo: int = 2, pessoa: str | None = None, espera: int | None = None):
+    """Ciclo do jogo. ``modo`` 1 = robô contra pessoa (``pessoa`` é a marca dela;
+    pergunta-se se for None), 2 = o robô executa as jogadas das duas marcas.
+    ``espera``: pausa antes de cada jogada do robô (ver ``antes_do_robo``)."""
+    entrada = entrada or input
+    if modo == 1 and pessoa is None:
+        pessoa = perguntar_marca(entrada)
+        if pessoa is None:
+            return tab
+    if modo != 1:
+        pessoa = None
+    log.registar('comando', comando='modo', modo=modo, pessoa=pessoa,
+                 robo=outra(pessoa) if pessoa else None)
     print(tab.desenhar())
     if tab.terminado():
         print(f'Fim de jogo: {tab.mensagem_fim()}')
         print(DICA_FIM)
     else:
         print('Escreve uma casa (por exemplo b2) ou "ajuda".')
-    incerto = False
+    incerto = parado = False
     while True:
-        try:
-            linha = entrada(_prompt(tab, incerto)).strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            break
+        linha = None
+        # ---- modo 1: na vez do robô, ele joga sozinho (depois da pausa de segurança)
+        if pessoa and not (incerto or parado) and not tab.terminado() and tab.vez != pessoa:
+            casa = melhor_jogada(tab)
+            resposta = antes_do_robo(tab, casa, entrada, espera)
+            if resposta is None:
+                break
+            linha = resposta or None
+        if pessoa and linha is None and not (incerto or parado) and not tab.terminado() \
+                and tab.vez != pessoa:
+            d = processar_jogada(tab, casa, executor, log, quem='robô')
+            mostrar_desfecho(d, executor)
+            if d.aceite:
+                tab = d.tabuleiro
+                print(tab.desenhar())
+                if tab.terminado():
+                    print(DICA_FIM)
+            elif d.incerto:
+                incerto = True
+            else:
+                parado = True
+                print(PARADO)
+            continue
+
+        if linha is None:
+            try:
+                linha = entrada(_prompt(tab, incerto, pessoa, parado)).strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
         if not linha:
             continue
         cmd, _, arg = linha.partition(' ')
@@ -238,14 +371,26 @@ def interativo(tab: Tabuleiro, executor: Executor, log: SessionLog, entrada=inpu
             d = processar_arrumacao(tab, executor, log)
             mostrar_arrumacao(d, executor)
             if d.aceite:
-                tab = d.tabuleiro
+                tab, parado = d.tabuleiro, False
+                if pessoa:
+                    pessoa = perguntar_marca(entrada)
+                    if pessoa is None:
+                        break
+                    log.registar('comando', comando='modo', modo=1, pessoa=pessoa,
+                                 robo=outra(pessoa))
                 print(tab.desenhar())
             elif d.incerto:
                 incerto = True
         elif cmd == 'novo':
-            tab, incerto = Tabuleiro(), False
+            tab, incerto, parado = Tabuleiro(), False, False
             log.registar('estado', origem='novo', estado=tab.para_dict())
             print(AVISO_NOVO)
+            if pessoa:
+                pessoa = perguntar_marca(entrada)
+                if pessoa is None:
+                    break
+                log.registar('comando', comando='modo', modo=1, pessoa=pessoa,
+                             robo=outra(pessoa))
             print(tab.desenhar())
         elif cmd == 'mostrar':
             print(tab.desenhar())
@@ -263,13 +408,20 @@ def interativo(tab: Tabuleiro, executor: Executor, log: SessionLog, entrada=inpu
             except (OSError, ValueError) as e:
                 print(f'não foi possível carregar: {e}')
                 continue
-            incerto = False
+            incerto = parado = False
             log.registar('estado', origem=arg, estado=tab.para_dict())
             print(tab.desenhar())
         elif incerto:
             print('Estado incerto depois de uma falha: usa "carregar F.json" primeiro.')
+        elif parado:
+            print(PARADO)
+        elif pessoa and not tab.terminado() and tab.vez != pessoa:
+            print(VEZ_DO_ROBO)
         else:
-            d = processar_jogada(tab, linha, executor, log)
+            if pessoa:          # modo 1: a pessoa já pôs a marca à mão
+                d = processar_jogada(tab, linha, executor, log, quem='pessoa', manual=True)
+            else:
+                d = processar_jogada(tab, linha, executor, log)
             mostrar_desfecho(d, executor)
             if d.aceite:
                 tab = d.tabuleiro
@@ -289,6 +441,14 @@ def construir_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog='play', description='Jogo do galo com o Lite 6 (FR-08).',
                                 formatter_class=argparse.RawDescriptionHelpFormatter,
                                 epilog=AJUDA)
+    p.add_argument('--modo', type=int, choices=(1, 2),
+                   help='1 = robô contra pessoa, 2 = o robô executa as duas marcas '
+                        '(sem isto, pergunta ao arrancar)')
+    p.add_argument('--pessoa', type=str.upper, choices=MARCAS,
+                   help='modo 1: a marca da pessoa (sem isto, pergunta)')
+    p.add_argument('--espera', type=int, default=None, metavar='N',
+                   help='modo 1: contagem de N segundos antes de cada jogada do robô, em vez '
+                        'de pedir Enter (0 = não espera, só para simulação)')
     p.add_argument('--estado', help='ficheiro JSON com o estado do tabuleiro')
     p.add_argument('--jogada', help='executa só esta jogada (por exemplo b2) e termina')
     p.add_argument('--X', help='casas com X, ex.: a1,b2')
@@ -323,7 +483,10 @@ def main(argv=None) -> int:
             return 0 if d.aceite or d.plano is None else (3 if d.incerto else 1)
         if texto:
             return uma_jogada(tab, texto, executor, log)
-        interativo(tab, executor, log)
+        modo = args.modo or perguntar_modo()
+        if modo is None:
+            return 0
+        interativo(tab, executor, log, modo=modo, pessoa=args.pessoa, espera=args.espera)
         return 0
 
 
