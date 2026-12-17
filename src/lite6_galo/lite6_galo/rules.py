@@ -1,4 +1,4 @@
-"""Regras do jogo do galo (FR-08).
+"""Regras do jogo do galo (FR-06).
 
 Python puro: não depende de ROS nem do robô.
 

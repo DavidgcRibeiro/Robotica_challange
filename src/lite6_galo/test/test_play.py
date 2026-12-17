@@ -188,9 +188,9 @@ def _sessao(comandos, executor, **kw):
 def test_modo_1_pessoa_X_robo_O(capsys):
     robo = ExecutorEspiao()
     # pessoa X: a1; robô responde b2 (centro); pessoa c3; robô defende num lado; ...
-    final = _sessao(['X', 'a1', 'b2', 'c3', 'sair'], robo, modo=1)
+    final = _sessao(['O', 'a1', 'b2', 'c3', 'sair'], robo, modo=1)   # robô O
     saida = capsys.readouterr().out
-    assert 'Tu és X, o robô é O' in saida
+    assert 'O robô joga com O, tu com X' in saida
     assert 'Robô (O) joga: b2' in saida
     assert 'X em a1  (posta à mão)' in saida
     assert 'RECUSADA: b2 está ocupada' in saida                     # a pessoa tentou b2
@@ -201,28 +201,28 @@ def test_modo_1_pessoa_X_robo_O(capsys):
 
 def test_modo_1_robo_X_comeca(capsys):
     robo = ExecutorEspiao()
-    final = _sessao(['O', 'sair'], robo, modo=1)
+    final = _sessao(['X', 'sair'], robo, modo=1)                     # robô X
     assert 'Robô (X) joga: b2' in capsys.readouterr().out
     assert final.casas == {'b2': X} and robo.planos[0][0].origem == 'x1'
 
 
 def test_modo_1_robo_ganha_se_a_pessoa_errar(capsys):
     # pessoa X joga a1, b1 (sem bloquear); robô O fecha a diagonal ou a coluna
-    final = _sessao(['X', 'a1', 'a2', 'c2', 'sair'], ExecutorSimulado(), modo=1)
+    final = _sessao(['O', 'a1', 'a2', 'c2', 'sair'], ExecutorSimulado(), modo=1)
     saida = capsys.readouterr().out
-    assert 'A peça O ganhou!' in saida and final.vencedor() == O
+    assert 'Fim de jogo: O robô ganhou!' in saida and final.vencedor() == O
 
 
 def test_modo_1_arrumar_pergunta_outra_vez(capsys):
-    final = _sessao(['X', 'a1', 'arrumar', 'O', 'sair'], ExecutorSimulado(), modo=1)
+    final = _sessao(['O', 'a1', 'arrumar', 'X', 'sair'], ExecutorSimulado(), modo=1)
     saida = capsys.readouterr().out
-    assert saida.count('Queres ser X') == 0              # a pergunta vai no prompt, não no print
-    assert 'Tu és O, o robô é X' in saida
+    assert saida.count('Com que marca') == 0             # a pergunta vai no prompt, não no print
+    assert 'O robô joga com X, tu com O' in saida
     assert final.casas == {'b2': X}                      # jogo novo: o robô (X) já abriu
 
 
 def test_modo_1_robo_nao_consegue_fica_parado(capsys):
-    final = _sessao(['O', 'a1', 'sair'], ExecutorQueFalha(moveu=False), modo=1)
+    final = _sessao(['X', 'a1', 'sair'], ExecutorQueFalha(moveu=False), modo=1)
     saida = capsys.readouterr().out
     assert 'O robô não conseguiu jogar' in saida
     assert final.casas == {}                             # nada mudou e a pessoa não jogou

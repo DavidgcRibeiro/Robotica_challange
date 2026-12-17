@@ -1,4 +1,4 @@
-"""Interface do jogo do galo por linha de comandos (FR-08).
+"""Interface do jogo do galo por linha de comandos (FR-06).
 
 Dois modos de jogo (pergunta-se ao arrancar, ou --modo 1 / --modo 2):
 
@@ -45,6 +45,7 @@ from pathlib import Path
 from lite6_galo.plan import (Executor, ExecutorSimulado, Passo, Resultado, planear,
                              planear_arrumacao)
 from lite6_galo.ia import melhor_jogada
+from lite6_galo.reserva import Reserva, ReservaVazia, ler_lugares
 from lite6_galo.rules import MARCAS, Jogada, JogadaRecusada, Tabuleiro, outra
 from lite6_galo.session_log import SessionLog
 
@@ -58,6 +59,10 @@ Comandos:
   carregar F.json   substitui o estado (por exemplo depois de uma falha)
   arrumar           o robô devolve todas as marcas à reserva e começa outro jogo
   novo              começa outro jogo (as marcas já foram repostas à mão)
+  reserva           mostra que lugares das reservas têm marca
+  vazio x2,o1       declara lugares deixados vazios à mão (o robô não pega lá)
+  repor x2          declara que um lugar voltou a ter marca
+  pegar x3 b2       jogada do robô tirando a marca do lugar x3 (recusada se estiver vazio)
   ajuda             esta mensagem
   sair              termina a sessão"""
 
@@ -73,51 +78,88 @@ class Desfecho:
     resultado: Resultado | None = None
     tabuleiro: Tabuleiro | None = None    # estado depois; None se ficou incerto
     incerto: bool = False
+    tempos: dict | None = None            # execucao_s, ciclo_s (T-06)
 
 
 def processar_jogada(tab: Tabuleiro, texto: str, executor: Executor,
-                     log: SessionLog, quem: str = 'operador', manual: bool = False) -> Desfecho:
+                     log: SessionLog, quem: str = 'operador', manual: bool = False,
+                     reserva: Reserva | None = None, pessoa: str | None = None,
+                     origem: str | None = None, t_inicio: float | None = None) -> Desfecho:
     """Valida -> planeia -> executa -> atualiza. Uma jogada ilegal NUNCA chega
-    ao executor, por isso o robô não se mexe (FR-08).
+    ao executor, por isso o robô não se mexe (FR-06).
 
-    quem:    'operador' (modo 2), 'pessoa' ou 'robô' (modo 1); só para o registo
-    manual:  a marca já foi posta À MÃO pela pessoa (modo 1): valida-se e
-             atualiza-se o tabuleiro, sem plano e sem chamar o executor
+    quem:     'operador' (modo 2), 'pessoa' ou 'robô' (modo 1); para o registo
+    manual:   a marca já foi posta À MÃO pela pessoa (modo 1): valida-se e
+              atualiza-se o tabuleiro, sem plano e sem chamar o executor
+    reserva:  registo dos lugares ocupados (FR-05); é atualizado se a jogada
+              for feita. Sem ele assume-se a reserva cheia, usada por ordem.
+    pessoa:   modo 1, a marca da pessoa: uma jogada dela fora de vez é recusada
+    origem:   lugar da reserva pedido explicitamente (comando ``pegar``)
+    t_inicio: time.monotonic() de quando entrou a jogada da pessoa: regista o
+              tempo de ciclo até o robô chegar a home (T-06, PR-06)
     """
+    t0 = time.monotonic()
     registo = {'texto': texto, 'quem': quem, 'vez': tab.vez, 'estado_antes': tab.para_dict()}
+    if reserva is not None:
+        registo['reserva_antes'] = reserva.para_dict()
+
+    def recusar(motivo: str) -> Desfecho:
+        log.registar('jogada', **registo, aceite=False, motivo=motivo, movimento=False)
+        return Desfecho(False, motivo, tabuleiro=tab)
+
+    if quem == 'pessoa' and pessoa and not tab.terminado() and tab.vez != pessoa:
+        return recusar(f'fora de vez: é a vez do robô ({tab.vez})')
     try:
         jogada = tab.validar(texto)
     except JogadaRecusada as e:
-        log.registar('jogada', **registo, aceite=False, motivo=e.motivo)
-        return Desfecho(False, e.motivo, tabuleiro=tab)
+        return recusar(e.motivo)
 
     if manual:
         novo = tab.aplicar(jogada)
+        if reserva is not None:          # a pessoa tira a próxima marca da sua fila
+            livres = reserva.livres(jogada.marca)
+            if livres:
+                reserva.retirar(livres[0])
         log.registar('jogada', **registo, aceite=True, motivo='', jogada=str(jogada),
                      manual=True, plano=[], resultado=None, estado_depois=novo.para_dict(),
+                     reserva_depois=reserva.para_dict() if reserva else None,
                      incerto=False, fim=novo.resultado())
         return Desfecho(True, '', jogada, [], None, novo)
 
-    plano = planear(tab, jogada)
+    try:
+        plano = planear(tab, jogada, reserva, origem)
+    except ReservaVazia as e:            # FR-05 (c): nada se mexe
+        return recusar(e.motivo)
     resultado = executor.executar(plano)
+    t1 = time.monotonic()
 
     if resultado.ok:
         novo, incerto, motivo = tab.aplicar(jogada), False, ''
-    elif not resultado.moveu:          # recusada antes de mexer (FR-07): nada mudou
+        if reserva is not None:
+            for p in plano:
+                reserva.retirar(p.origem)
+    elif not resultado.moveu:          # recusada antes de mexer (FR-05 b): nada mudou
         novo, incerto, motivo = tab, False, resultado.motivo
-    else:                              # falhou a meio (FR-09): estado real desconhecido
+    else:                              # falhou a meio (FR-07): estado real desconhecido
         novo, incerto = None, True
         motivo = f'{resultado.motivo} (no passo {resultado.passo})'
 
+    tempos = {'execucao_s': round(t1 - t0, 3)}
+    if t_inicio is not None:
+        tempos['ciclo_s'] = round(t1 - t_inicio, 3)
     log.registar('jogada', **registo, aceite=resultado.ok, motivo=motivo,
                  jogada=str(jogada), plano=[p.para_dict() for p in plano],
-                 resultado=asdict(resultado),
-                 estado_depois=novo.para_dict() if novo else None, incerto=incerto,
+                 resultado=asdict(resultado), movimento=resultado.moveu, **tempos,
+                 estado_depois=novo.para_dict() if novo else None,
+                 reserva_depois=reserva.para_dict() if reserva else None, incerto=incerto,
                  fim=novo.resultado() if novo else None)
-    return Desfecho(resultado.ok, motivo, jogada, plano, resultado, novo, incerto)
+    d = Desfecho(resultado.ok, motivo, jogada, plano, resultado, novo, incerto)
+    d.tempos = tempos
+    return d
 
 
-def processar_arrumacao(tab: Tabuleiro, executor: Executor, log: SessionLog) -> Desfecho:
+def processar_arrumacao(tab: Tabuleiro, executor: Executor, log: SessionLog,
+                        reserva: Reserva | None = None) -> Desfecho:
     """Devolve todas as marcas à reserva. Se correr bem, o tabuleiro fica vazio
     (jogo novo). Pode ser pedida a qualquer momento, também a meio de um jogo."""
     registo = {'estado_antes': tab.para_dict()}
@@ -125,11 +167,18 @@ def processar_arrumacao(tab: Tabuleiro, executor: Executor, log: SessionLog) -> 
         log.registar('arrumar', **registo, aceite=False, motivo='o tabuleiro já está vazio')
         return Desfecho(False, 'o tabuleiro já está vazio', tabuleiro=tab)
 
-    plano = planear_arrumacao(tab)
+    try:
+        plano = planear_arrumacao(tab, reserva)
+    except ReservaVazia as e:
+        log.registar('arrumar', **registo, aceite=False, motivo=e.motivo, movimento=False)
+        return Desfecho(False, e.motivo, None, [], None, tab)
     resultado = executor.executar(plano)
 
     if resultado.ok:
         novo, incerto, motivo = Tabuleiro(), False, ''
+        if reserva is not None:
+            for p in plano:
+                reserva.repor(p.destino)
     elif not resultado.moveu:
         novo, incerto, motivo = tab, False, resultado.motivo
     else:   # algumas marcas podem já ter voltado à reserva: não se sabe o estado real
@@ -138,7 +187,8 @@ def processar_arrumacao(tab: Tabuleiro, executor: Executor, log: SessionLog) -> 
 
     log.registar('arrumar', **registo, aceite=resultado.ok, motivo=motivo,
                  plano=[p.para_dict() for p in plano], resultado=asdict(resultado),
-                 estado_depois=novo.para_dict() if novo else None, incerto=incerto)
+                 estado_depois=novo.para_dict() if novo else None, incerto=incerto,
+                 reserva_depois=reserva.para_dict() if reserva else None)
     return Desfecho(resultado.ok, motivo, None, plano, resultado, novo, incerto)
 
 
@@ -197,12 +247,27 @@ def criar_executor(args) -> Executor:
 
 # --------------------------------------------------------------------------- saída
 
-def mostrar_desfecho(d: Desfecho, executor: Executor):
+def anuncio_fim(tab: Tabuleiro, pessoa: str | None = None) -> str | None:
+    """Anúncio do fim do jogo (FR-06). No modo 1, do ponto de vista do robô."""
+    if not tab.terminado():
+        return None
+    if pessoa is None:
+        return tab.mensagem_fim()
+    v = tab.vencedor()
+    if v is None:
+        return 'Empate!'
+    return 'O robô ganhou!' if v != pessoa else 'Ganhaste! O robô perdeu.'
+
+
+def mostrar_desfecho(d: Desfecho, executor: Executor, pessoa: str | None = None):
     if d.aceite:
         print(f'OK  {d.jogada}  ({executor.nome if d.plano else "posta à mão"})')
         for i, passo in enumerate(d.plano, 1):
             print(f'   {i}. {passo}')
-        fim = d.tabuleiro.mensagem_fim()
+        if d.tempos and 'ciclo_s' in d.tempos:
+            print(f'   tempo de ciclo: {d.tempos["ciclo_s"]:.1f} s desde a tua jogada '
+                  f'(robô: {d.tempos["execucao_s"]:.1f} s)')
+        fim = anuncio_fim(d.tabuleiro, pessoa)
         if fim:
             print(f'Fim de jogo: {fim}')
         return
@@ -217,8 +282,9 @@ def mostrar_desfecho(d: Desfecho, executor: Executor):
 
 # --------------------------------------------------------------------------- modos
 
-def uma_jogada(tab: Tabuleiro, texto: str, executor: Executor, log: SessionLog) -> int:
-    d = processar_jogada(tab, texto, executor, log)
+def uma_jogada(tab: Tabuleiro, texto: str, executor: Executor, log: SessionLog,
+               reserva: Reserva | None = None) -> int:
+    d = processar_jogada(tab, texto, executor, log, reserva=reserva)
     mostrar_desfecho(d, executor)
     if d.aceite:
         return 0
@@ -228,7 +294,8 @@ def uma_jogada(tab: Tabuleiro, texto: str, executor: Executor, log: SessionLog) 
 DICA_FIM = ('Escreve "arrumar" para o robô repor as marcas e começar outro jogo, '
             '"novo" se já as repuseste à mão, ou "sair".')
 AVISO_NOVO = ('Jogo novo. Antes de continuar, retira as marcas do tabuleiro e repõe-nas na '
-              'reserva (x1..x5, o1..o4): o robô assume que o tabuleiro está vazio.')
+              'reserva (x1..x5, o1..o4): o robô assume que o tabuleiro está vazio e a '
+              'reserva cheia (usa "vazio x2,..." para lugares que fiquem vazios).')
 
 
 MENU_MODO = """Escolhe o modo:
@@ -282,14 +349,15 @@ def perguntar_modo(entrada=None) -> int | None:
 
 
 def perguntar_marca(entrada=None) -> str | None:
-    """Modo 1: a marca da pessoa. X começa."""
+    """Modo 1: pergunta com que marca joga o robô (§1.2) e devolve a marca da PESSOA."""
     entrada = entrada or input
     while True:
-        resposta = entrada('Queres ser X (começas) ou O? [X/O] > ').strip().upper()
+        resposta = entrada('Com que marca joga o robô? X começa. [X/O] > ').strip().upper()
         if resposta in MARCAS:
-            print(f'Tu és {resposta}, o robô é {outra(resposta)}. '
-                  'Põe as tuas marcas à mão e escreve a casa onde as puseste.')
-            return resposta
+            pessoa = outra(resposta)
+            print(f'O robô joga com {resposta}, tu com {pessoa}. '
+                  'Põe as tuas marcas à mão (a próxima da tua fila) e escreve a casa.')
+            return pessoa
         if resposta == 'SAIR':
             return None
         print('Escreve X ou O (ou "sair").')
@@ -303,54 +371,87 @@ def _prompt(tab: Tabuleiro, incerto: bool, pessoa: str | None = None,
         return '[PARADO] > '
     if tab.terminado():
         return '[FIM] > '
-    return f'[{tab.vez}, tu] > ' if pessoa else f'[{tab.vez}] > '
+    if pessoa:
+        return f'[{tab.vez}, tu] > ' if tab.vez == pessoa else f'[{tab.vez}, robô] > '
+    return f'[{tab.vez}] > '
 
 
 def interativo(tab: Tabuleiro, executor: Executor, log: SessionLog, entrada=None,
-               modo: int = 2, pessoa: str | None = None, espera: int | None = None):
+               modo: int = 2, pessoa: str | None = None, espera: int | None = None,
+               reserva: Reserva | None = None):
     """Ciclo do jogo. ``modo`` 1 = robô contra pessoa (``pessoa`` é a marca dela;
     pergunta-se se for None), 2 = o robô executa as jogadas das duas marcas.
-    ``espera``: pausa antes de cada jogada do robô (ver ``antes_do_robo``)."""
+    ``espera``: pausa antes de cada jogada do robô (ver ``antes_do_robo``).
+    ``reserva``: lugares ocupados das reservas (FR-05); por defeito, coerente com o tabuleiro."""
     entrada = entrada or input
+    reserva = reserva or Reserva.para(tab)
     if modo == 1 and pessoa is None:
         pessoa = perguntar_marca(entrada)
         if pessoa is None:
             return tab
     if modo != 1:
         pessoa = None
-    log.registar('comando', comando='modo', modo=modo, pessoa=pessoa,
-                 robo=outra(pessoa) if pessoa else None)
+
+    def registar_modo():
+        log.registar('comando', comando='modo', modo=modo, pessoa=pessoa,
+                     robo=outra(pessoa) if pessoa else None, reserva=reserva.para_dict())
+
+    def nova_marca() -> bool:
+        nonlocal pessoa
+        pessoa = perguntar_marca(entrada)
+        if pessoa is None:
+            return False
+        registar_modo()
+        return True
+
+    def depois(d: Desfecho):
+        """Atualiza o estado depois de uma jogada; devolve o tabuleiro novo."""
+        nonlocal incerto
+        mostrar_desfecho(d, executor, pessoa)
+        if d.aceite:
+            print(d.tabuleiro.desenhar())
+            if d.tabuleiro.terminado():
+                print(DICA_FIM)
+            return d.tabuleiro
+        if d.incerto:
+            incerto = True
+        elif tab.terminado():
+            print(DICA_FIM)
+        return tab
+
+    registar_modo()
     print(tab.desenhar())
+    if reserva.vazios('X') or reserva.vazios('O'):
+        print(reserva.descricao())
     if tab.terminado():
-        print(f'Fim de jogo: {tab.mensagem_fim()}')
+        print(f'Fim de jogo: {anuncio_fim(tab, pessoa)}')
         print(DICA_FIM)
     else:
         print('Escreve uma casa (por exemplo b2) ou "ajuda".')
     incerto = parado = False
+    t_pessoa = None                      # quando entrou a última jogada da pessoa (T-06)
     while True:
         linha = None
+        vez_do_robo = (pessoa and not (incerto or parado) and not tab.terminado()
+                       and tab.vez != pessoa)
         # ---- modo 1: na vez do robô, ele joga sozinho (depois da pausa de segurança)
-        if pessoa and not (incerto or parado) and not tab.terminado() and tab.vez != pessoa:
+        if vez_do_robo:
             casa = melhor_jogada(tab)
-            resposta = antes_do_robo(tab, casa, entrada, espera)
+            if not reserva.livres(tab.vez):        # nada para pegar: recusa já, sem pausa
+                resposta = ''
+            else:
+                resposta = antes_do_robo(tab, casa, entrada, espera)
             if resposta is None:
                 break
-            linha = resposta or None
-        if pessoa and linha is None and not (incerto or parado) and not tab.terminado() \
-                and tab.vez != pessoa:
-            d = processar_jogada(tab, casa, executor, log, quem='robô')
-            mostrar_desfecho(d, executor)
-            if d.aceite:
-                tab = d.tabuleiro
-                print(tab.desenhar())
-                if tab.terminado():
-                    print(DICA_FIM)
-            elif d.incerto:
-                incerto = True
-            else:
-                parado = True
-                print(PARADO)
-            continue
+            if resposta == '':
+                d = processar_jogada(tab, casa, executor, log, quem='robô', reserva=reserva,
+                                     t_inicio=t_pessoa)
+                tab = depois(d)
+                if not d.aceite and not d.incerto:
+                    parado = True
+                    print(PARADO)
+                continue
+            linha = resposta
 
         if linha is None:
             try:
@@ -367,40 +468,50 @@ def interativo(tab: Tabuleiro, executor: Executor, log: SessionLog, entrada=None
             break
         if cmd == 'ajuda':
             print(AJUDA)
+        elif cmd == 'reserva':
+            print(reserva.descricao())
+        elif cmd in ('vazio', 'repor'):
+            try:
+                nomes = ler_lugares(arg)
+            except ValueError as e:
+                print(e)
+                continue
+            if not nomes:
+                print(f'uso: {cmd} x2,o1')
+                continue
+            for n in nomes:
+                (reserva.retirar if cmd == 'vazio' else reserva.repor)(n)
+            log.registar('reserva', comando=cmd, lugares=nomes, reserva=reserva.para_dict())
+            print(reserva.descricao())
         elif cmd == 'arrumar':
             if incerto:
                 print('Estado incerto depois de uma falha: usa "carregar F.json" primeiro.')
                 continue
-            d = processar_arrumacao(tab, executor, log)
+            d = processar_arrumacao(tab, executor, log, reserva)
             mostrar_arrumacao(d, executor)
             if d.aceite:
                 tab, parado = d.tabuleiro, False
-                if pessoa:
-                    pessoa = perguntar_marca(entrada)
-                    if pessoa is None:
-                        break
-                    log.registar('comando', comando='modo', modo=1, pessoa=pessoa,
-                                 robo=outra(pessoa))
+                if pessoa and not nova_marca():
+                    break
                 print(tab.desenhar())
             elif d.incerto:
                 incerto = True
         elif cmd == 'novo':
             tab, incerto, parado = Tabuleiro(), False, False
-            log.registar('estado', origem='novo', estado=tab.para_dict())
+            reserva = Reserva.para(tab)
+            log.registar('estado', origem='novo', estado=tab.para_dict(),
+                         reserva=reserva.para_dict())
             print(AVISO_NOVO)
-            if pessoa:
-                pessoa = perguntar_marca(entrada)
-                if pessoa is None:
-                    break
-                log.registar('comando', comando='modo', modo=1, pessoa=pessoa,
-                             robo=outra(pessoa))
+            if pessoa and not nova_marca():
+                break
             print(tab.desenhar())
         elif cmd == 'mostrar':
             print(tab.desenhar())
+            print(reserva.descricao())
         elif cmd == 'legais':
             legais = tab.legais()
             print('  ' + (' '.join(j.casa for j in legais) if legais
-                          else f'(nenhuma: {tab.mensagem_fim()})'))
+                          else f'(nenhuma: {anuncio_fim(tab, pessoa)})'))
         elif cmd == 'guardar' and arg:
             guardar_estado(tab, arg)
             log.registar('comando', comando='guardar', ficheiro=arg)
@@ -412,43 +523,59 @@ def interativo(tab: Tabuleiro, executor: Executor, log: SessionLog, entrada=None
                 print(f'não foi possível carregar: {e}')
                 continue
             incerto = parado = False
-            log.registar('estado', origem=arg, estado=tab.para_dict())
+            reserva = Reserva.para(tab)
+            log.registar('estado', origem=arg, estado=tab.para_dict(),
+                         reserva=reserva.para_dict())
             print(tab.desenhar())
+            print(reserva.descricao())
         elif incerto:
             print('Estado incerto depois de uma falha: usa "carregar F.json" primeiro.')
         elif parado:
             print(PARADO)
-        elif pessoa and not tab.terminado() and tab.vez != pessoa:
-            print(VEZ_DO_ROBO)
-        else:
-            if pessoa:          # modo 1: a pessoa já pôs a marca à mão
-                d = processar_jogada(tab, linha, executor, log, quem='pessoa', manual=True)
-            else:
-                d = processar_jogada(tab, linha, executor, log)
-            mostrar_desfecho(d, executor)
+        elif cmd == 'pegar':
+            # pedido explícito de preensão: "pegar x3 b2" = jogada do robô tirando de x3
+            partes = arg.split()
+            if len(partes) != 2:
+                print('uso: pegar LUGAR CASA   (por exemplo: pegar x3 b2)')
+                continue
+            if pessoa and tab.vez == pessoa and not tab.terminado():
+                print(f'Agora é a tua vez ({pessoa}): o pedido de preensão é para a vez do robô.')
+                continue
+            d = processar_jogada(tab, partes[1], executor, log,
+                                 quem='robô' if pessoa else 'operador', reserva=reserva,
+                                 origem=partes[0], t_inicio=t_pessoa)
+            tab = depois(d)
+        elif pessoa:
+            # modo 1: a pessoa já pôs a marca à mão (fora de vez é recusado e registado)
+            d = processar_jogada(tab, linha, executor, log, quem='pessoa', manual=True,
+                                 reserva=reserva, pessoa=pessoa)
             if d.aceite:
-                tab = d.tabuleiro
-                print(tab.desenhar())
-                if tab.terminado():
-                    print(DICA_FIM)
-            elif d.incerto:
-                incerto = True
-            elif tab.terminado():
-                print(DICA_FIM)
+                t_pessoa = time.monotonic()
+            tab = depois(d)
+            if not d.aceite and not tab.terminado() and tab.vez != pessoa:
+                print(VEZ_DO_ROBO)
+        else:
+            d = processar_jogada(tab, linha, executor, log, reserva=reserva)
+            tab = depois(d)
     return tab
 
 
 # --------------------------------------------------------------------------- main
 
 def construir_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog='play', description='Jogo do galo com o Lite 6 (FR-08).',
+    p = argparse.ArgumentParser(prog='play', description='Jogo do galo com o Lite 6 (FR-06).',
                                 formatter_class=argparse.RawDescriptionHelpFormatter,
                                 epilog=AJUDA)
     p.add_argument('--modo', type=int, choices=(1, 2),
                    help='1 = robô contra pessoa, 2 = o robô executa as duas marcas '
                         '(sem isto, pergunta ao arrancar)')
+    p.add_argument('--marca-robo', type=str.upper, choices=MARCAS,
+                   help='modo 1: com que marca joga o robô (sem isto, pergunta)')
     p.add_argument('--pessoa', type=str.upper, choices=MARCAS,
-                   help='modo 1: a marca da pessoa (sem isto, pergunta)')
+                   help='modo 1: a marca da pessoa (alternativa a --marca-robo)')
+    p.add_argument('--vazios', default=None, metavar='LUGARES',
+                   help='lugares das reservas deixados vazios à mão antes de começar, '
+                        'ex.: x2,x4 (FR-05)')
     p.add_argument('--espera', type=int, default=None, metavar='N',
                    help='modo 1: contagem de N segundos antes de cada jogada do robô, em vez '
                         'de pedir Enter (0 = não espera, só para simulação)')
@@ -474,6 +601,7 @@ def main(argv=None) -> int:
     try:
         dados = estado_dos_argumentos(args)
         tab = Tabuleiro.de_dict(dados) if dados else Tabuleiro()
+        reserva = Reserva.para(tab, args.vazios or (dados or {}).get('vazios'))
     except (OSError, ValueError) as e:
         print(f'Estado inválido: {e}', file=sys.stderr)
         return 2
@@ -482,19 +610,22 @@ def main(argv=None) -> int:
 
     with SessionLog(None if args.sem_registo else args.logs) as log:
         modo = 'arrumar' if args.arrumar else 'uma_jogada' if texto else 'interativo'
-        log.registar('inicio', executor=executor.nome, modo=modo, estado=tab.para_dict())
+        log.registar('inicio', executor=executor.nome, modo=modo, estado=tab.para_dict(),
+                     reserva=reserva.para_dict())
         if log.caminho:
             print(f'registo: {log.caminho}')
         if args.arrumar:
-            d = processar_arrumacao(tab, executor, log)
+            d = processar_arrumacao(tab, executor, log, reserva)
             mostrar_arrumacao(d, executor)
             return 0 if d.aceite or d.plano is None else (3 if d.incerto else 1)
         if texto:
-            return uma_jogada(tab, texto, executor, log)
+            return uma_jogada(tab, texto, executor, log, reserva)
         modo = args.modo or perguntar_modo()
         if modo is None:
             return 0
-        interativo(tab, executor, log, modo=modo, pessoa=args.pessoa, espera=args.espera)
+        pessoa = args.pessoa or (outra(args.marca_robo) if args.marca_robo else None)
+        interativo(tab, executor, log, modo=modo, pessoa=pessoa, espera=args.espera,
+                   reserva=reserva)
         return 0
 
 

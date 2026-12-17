@@ -1,0 +1,15 @@
+{
+  "descricao": "Pessoa X não bloqueia; o robô responde.",
+  "parte": "a",
+  "robo": "O",
+  "X": [
+    "a1",
+    "c1"
+  ],
+  "O": [
+    "b1",
+    "b2"
+  ],
+  "jogada": "a3",
+  "esperado": "aceite"
+}

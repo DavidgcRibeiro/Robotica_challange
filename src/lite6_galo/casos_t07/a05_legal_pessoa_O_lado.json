@@ -1,0 +1,14 @@
+{
+  "descricao": "Pessoa O joga num lado.",
+  "parte": "a",
+  "robo": "X",
+  "X": [
+    "b2",
+    "a1"
+  ],
+  "O": [
+    "c3"
+  ],
+  "jogada": "b1",
+  "esperado": "aceite"
+}

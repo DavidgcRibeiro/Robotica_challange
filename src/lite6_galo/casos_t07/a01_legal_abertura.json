@@ -1,0 +1,9 @@
+{
+  "descricao": "Primeira jogada da pessoa (X) no centro.",
+  "parte": "a",
+  "robo": "O",
+  "X": [],
+  "O": [],
+  "jogada": "b2",
+  "esperado": "aceite"
+}

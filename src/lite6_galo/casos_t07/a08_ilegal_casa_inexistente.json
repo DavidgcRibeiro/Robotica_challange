@@ -1,0 +1,10 @@
+{
+  "descricao": "Casa inexistente.",
+  "parte": "a",
+  "robo": "O",
+  "X": [],
+  "O": [],
+  "jogada": "d4",
+  "esperado": "recusado",
+  "motivo": "não existe"
+}

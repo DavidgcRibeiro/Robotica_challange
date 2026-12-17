@@ -20,6 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Protocol
 
+from lite6_galo.reserva import Reserva, ReservaVazia
 from lite6_galo.rules import CASAS, MARCAS, Jogada, Tabuleiro
 
 
@@ -39,26 +40,43 @@ class Passo:
         return dict(self.__dict__)
 
 
-def planear(tabuleiro: Tabuleiro, jogada: Jogada) -> list[Passo]:
-    """Plano físico de uma jogada JÁ VALIDADA por ``tabuleiro.validar``."""
-    origem = tabuleiro.proxima_da_reserva(jogada.marca)
-    return [Passo('colocar', jogada.marca, origem, jogada.casa)]
+def planear(tabuleiro: Tabuleiro, jogada: Jogada, reserva: Reserva | None = None,
+            origem: str | None = None) -> list[Passo]:
+    """Plano físico de uma jogada JÁ VALIDADA por ``tabuleiro.validar``.
+
+    reserva: registo dos lugares ocupados (FR-05). Sem ele assume-se a reserva
+             cheia e usada por ordem (o comportamento antigo).
+    origem:  lugar pedido explicitamente (comando ``pegar``); sem ele, o primeiro
+             lugar ainda ocupado da cor.
+    Levanta ReservaVazia (sem planear movimento) se não houver de onde pegar.
+    """
+    reserva = reserva or Reserva.para(tabuleiro)
+    if origem is None:
+        origem = reserva.proxima(jogada.marca)
+    else:
+        reserva.verificar_pegar(origem, jogada.marca)
+    return [Passo('colocar', jogada.marca, origem.lower(), jogada.casa)]
 
 
-def planear_arrumacao(tabuleiro: Tabuleiro) -> list[Passo]:
+def planear_arrumacao(tabuleiro: Tabuleiro, reserva: Reserva | None = None) -> list[Passo]:
     """Plano para devolver todas as marcas do tabuleiro à reserva.
 
-    As marcas da mesma cor são iguais, por isso basta encher os lugares x1, x2, ...
-    (e o1, o2, ...) por ordem, que são exatamente os que ficaram vazios: as marcas
-    saem da reserva por ordem (``proxima_da_reserva``). Recolhe-se casa a casa, de
-    a1 a c3, alternando o mínimo possível de lado da mesa: primeiro todos os X
-    (reserva à esquerda do robô), depois todos os O (à direita).
+    As marcas da mesma cor são iguais: cada uma vai para um lugar VAZIO da sua
+    cor, por ordem (x1, x2, ...). Recolhe-se casa a casa, de a1 a c3, primeiro
+    todos os X (reserva à esquerda do robô), depois todos os O (à direita).
+    Levanta ReservaVazia se uma cor tiver mais marcas no tabuleiro do que
+    lugares vazios para as receber.
     """
+    reserva = reserva or Reserva.para(tabuleiro)
     plano: list[Passo] = []
     for marca in MARCAS:
         casas = [c for c in CASAS if tabuleiro.casas.get(c) == marca]
-        for n, casa in enumerate(casas, 1):
-            plano.append(Passo('recolher', marca, casa, f'{marca.lower()}{n}'))
+        vazios = reserva.vazios(marca)
+        if len(casas) > len(vazios):
+            raise ReservaVazia(f'não há lugares vazios suficientes na reserva de {marca} '
+                               f'({len(casas)} marcas, {len(vazios)} lugares vazios)')
+        for casa, lugar in zip(casas, vazios):
+            plano.append(Passo('recolher', marca, casa, lugar))
     return plano
 
 
@@ -70,11 +88,11 @@ class Resultado:
 
     ok:      o plano foi todo executado e o braço está em home
     moveu:   o braço chegou a mexer-se. Com ok=False e moveu=False (por exemplo
-             uma casa inalcançável, FR-07) nada mudou no tabuleiro real; com
+             uma casa inalcançável, FR-05 b) nada mudou no tabuleiro real; com
              moveu=True o estado real é INCERTO e o operador tem de o confirmar
     motivo:  explicação para o operador quando ok=False
     passo:   índice (0..) do passo onde falhou, ou None
-    robo:    dados do robô para o registo (FR-10): configuração de juntas
+    robo:    dados do robô para o registo (FR-08): configuração de juntas
              escolhida, códigos de retorno do controlador, tempos...
     """
     ok: bool

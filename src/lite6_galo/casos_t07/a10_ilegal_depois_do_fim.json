@@ -1,0 +1,17 @@
+{
+  "descricao": "Jogada depois de o jogo terminar.",
+  "parte": "a",
+  "robo": "O",
+  "X": [
+    "a1",
+    "b1",
+    "c1"
+  ],
+  "O": [
+    "a2",
+    "b2"
+  ],
+  "jogada": "c3",
+  "esperado": "recusado",
+  "motivo": "já terminou"
+}

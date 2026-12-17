@@ -1,0 +1,19 @@
+{
+  "descricao": "O robô (X) joga a última casa livre.",
+  "parte": "b",
+  "robo": "X",
+  "X": [
+    "a3",
+    "c3",
+    "a2",
+    "b1"
+  ],
+  "O": [
+    "b3",
+    "b2",
+    "c2",
+    "a1"
+  ],
+  "quem": "robô",
+  "anuncio": "Empate!"
+}
