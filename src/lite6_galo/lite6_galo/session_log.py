@@ -1,4 +1,4 @@
-"""Registo de sessão (FR-10, T-14).
+"""Registo de sessão (FR-08, T-08 d).
 
 Um ficheiro por sessão, em JSON Lines (uma linha = um evento JSON), em
 ``<pasta>/sessao_AAAAMMDD_HHMMSS.jsonl``. Cada evento tem:

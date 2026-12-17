@@ -12,6 +12,7 @@ setup(
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml', 'INTERFACE.md']),
         ('share/' + package_name + '/casos', glob('casos/*.json')),
+        ('share/' + package_name + '/casos_t07', glob('casos_t07/*.json')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -23,6 +24,7 @@ setup(
         'console_scripts': [
             'play = lite6_galo.play:main',
             'run_casos = lite6_galo.run_casos:main',
+            'run_t07 = lite6_galo.run_t07:main',
             'gui = lite6_galo.gui:main',
         ],
     },

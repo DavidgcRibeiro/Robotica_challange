@@ -1,0 +1,15 @@
+{
+  "descricao": "Jogada a meio do jogo.",
+  "parte": "a",
+  "robo": "O",
+  "X": [
+    "a2",
+    "c2"
+  ],
+  "O": [
+    "b2",
+    "a1"
+  ],
+  "jogada": "c1",
+  "esperado": "aceite"
+}

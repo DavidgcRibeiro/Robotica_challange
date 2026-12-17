@@ -1,4 +1,4 @@
-"""Casos de validação da interface (o equivalente ao T-12 do desafio das damas).
+"""Casos de validação da interface do modo 2 (do enunciado antigo; o teste atual é o run_t07).
 
 Corre cada caso de ``casos/*.json`` PELA INTERFACE (a mesma função que
 ``play --estado caso.json``) e compara com o campo "esperado".

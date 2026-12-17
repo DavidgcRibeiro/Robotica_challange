@@ -1,0 +1,12 @@
+{
+  "descricao": "Casa ocupada.",
+  "parte": "a",
+  "robo": "X",
+  "X": [
+    "b2"
+  ],
+  "O": [],
+  "jogada": "b2",
+  "esperado": "recusado",
+  "motivo": "ocupada"
+}

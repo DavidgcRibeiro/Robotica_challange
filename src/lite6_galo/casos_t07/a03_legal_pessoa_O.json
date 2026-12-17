@@ -1,0 +1,11 @@
+{
+  "descricao": "Robô é X; a pessoa (O) responde num canto.",
+  "parte": "a",
+  "robo": "X",
+  "X": [
+    "b2"
+  ],
+  "O": [],
+  "jogada": "a1",
+  "esperado": "aceite"
+}

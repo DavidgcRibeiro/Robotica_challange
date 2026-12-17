@@ -1,0 +1,9 @@
+{
+  "descricao": "Robô X com x2 e x4 vazios: joga de x1, x3, x5 e depois reporta reserva vazia; um pedido de preensão em x2 é recusado.",
+  "parte": "c",
+  "robo": "X",
+  "X": [],
+  "O": [],
+  "vazios": "x2,x4",
+  "pedido_vazio": "x2"
+}

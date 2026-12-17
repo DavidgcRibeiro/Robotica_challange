@@ -1,0 +1,16 @@
+{
+  "descricao": "O robô (O) fecha a fila 2.",
+  "parte": "b",
+  "robo": "O",
+  "X": [
+    "a1",
+    "b1",
+    "c3"
+  ],
+  "O": [
+    "a2",
+    "b2"
+  ],
+  "quem": "robô",
+  "anuncio": "O robô ganhou!"
+}
