@@ -432,15 +432,28 @@ def joint_move_time(board, q0, q1, fk, v_tip_max, qdot_max=0.35, t_min=3.0, n=60
     return max(t_min, float(np.max(np.abs(q1 - q0))) / qdot_max, length / v_tip_max)
 
 
-def joint_log(header, samples, t0, trace):
-    """The joint log of one plan as a dict (written as JSON): header fields, the segments
-    (commanded trajectory, start/end times, return codes) and the measured samples, times in s
-    from t0."""
+def _samples(samples, t0, source):
+    """samples: (t, q[, finger[, qd]]) tuples -> dict of lists; qd (measured joint velocities,
+    rad/s) when the source gives them."""
     t = [round(s[0] - t0, 4) for s in samples]
     q = [[round(float(v), 6) for v in s[1]] for s in samples]
-    g = [None if s[2] is None else round(float(s[2]), 6) for s in samples]
+    g = [None if len(s) < 3 or s[2] is None else round(float(s[2]), 6) for s in samples]
+    out = {'fonte': source, 't': t, 'q': q, 'garra': g, 'n': len(t)}
+    if samples and len(samples[0]) > 3:
+        out['qd'] = [[round(float(v), 6) for v in s[3]] for s in samples]
+    return out
+
+
+def joint_log(header, samples, t0, trace, samples_ros=None, source='/joint_states'):
+    """The joint log of one plan as a dict (written as JSON): header fields, the segments
+    (commanded trajectory, start/end times, return codes) and the measured samples, times in s
+    from t0. On the real arm `samples` are the MEASURED joint positions and velocities polled
+    from the controller (SDK get_joint_states, ~100 Hz) and samples_ros those of /joint_states
+    (10 Hz there), kept for comparison."""
     out = dict(header)
-    out.update({'segmentos': trace, 'amostras': {'t': t, 'q': q, 'garra': g, 'n': len(t)}})
+    out.update({'segmentos': trace, 'amostras': _samples(samples, t0, source)})
+    if samples_ros is not None:
+        out['amostras_joint_states'] = _samples(samples_ros, t0, '/joint_states')
     return out
 
 
@@ -492,6 +505,8 @@ def log_config(board):
     lg = dict(board.cfg.get('log', {}))
     lg.setdefault('joints', True)
     lg.setdefault('folder', '~/shared/logs/juntas')
+    lg.setdefault('real_source', 'sdk')      # real arm: 'sdk' (get_joint_states polled) or 'joint_states'
+    lg.setdefault('sdk_rate_hz', 100.0)
     return lg
 
 
@@ -640,6 +655,13 @@ class ExecutorRobo:
                 raise SystemExit(f'could not connect to the controller at {ip} for the gripper')
         elif gripper != 'none':
             raise SystemExit("gripper must be 'sim', 'real' or 'none'")
+
+        # joint log source on the real arm: /joint_states comes at only 10 Hz from `lab real` (also
+        # with report_type:=dev), too coarse for T-05; the controller's real-time report (port
+        # 30003, about 100 Hz) is read over one more SDK connection, only for the log
+        self.sdk_rec, self._rec_sdk = None, None
+        if self.real and self.log_cfg['joints'] and self.log_cfg['real_source'] == 'sdk':
+            self._open_sdk_recorder()
 
         # home (FR-01): a fixed configuration; the planner keeps every fingertip point inside the
         # same boundary that the controller gets in the safe session
@@ -984,25 +1006,72 @@ class ExecutorRobo:
             self.parar('Ctrl+C')
             r = Resultado(ok=False, moveu=True, motivo='stopped by the operator (Ctrl+C)', robo=robo)
         finally:
-            samples, trace = self._rec_stop()
+            samples, trace, samples_ros = self._rec_stop()
         if r.moveu:
-            self._rec_save(robo, plano, samples, trace, r)
+            self._rec_save(robo, plano, samples, trace, r, samples_ros)
         return r
 
     # -- joint log (T-03, T-05, T-06) ------------------------------------------------------------
+    def _open_sdk_recorder(self):
+        """Measured joints at ~100 Hz on the real arm: a thread polls get_joint_states() over one
+        more SDK connection. (The controller's real-time report, port 30003, sends the TARGET
+        angles in servo mode, not the measured ones: it matched the commanded points to 1e-6 rad.)"""
+        import threading
+        if not self.robot_ip:
+            print('joint log: no ROBOT_IP, logging /joint_states (10 Hz) only')
+            return
+        try:
+            from xarm.wrapper import XArmAPI
+            rec = XArmAPI(self.robot_ip, is_radian=True)
+            code, st = rec.get_joint_states(is_radian=True)
+        except Exception as e:                  # the log must never stop the game
+            print(f'joint log: SDK polling not available ({e}); logging /joint_states only')
+            return
+        if not rec.connected or code != 0:
+            print(f'joint log: get_joint_states not available (code {code}); logging /joint_states only')
+            return
+        self.sdk_rec = rec
+        self._rec_period = 1.0 / float(self.log_cfg['sdk_rate_hz'])
+
+        def poll():
+            while self.sdk_rec is not None:
+                if self._rec_sdk is None:
+                    time.sleep(0.02)
+                    continue
+                t0 = time.monotonic()
+                try:
+                    code, st = rec.get_joint_states(is_radian=True)
+                except Exception:
+                    code = -1
+                t1 = time.monotonic()
+                if code == 0:
+                    with self._lock:
+                        if self._rec_sdk is not None:
+                            self._rec_sdk.append((0.5 * (t0 + t1), np.array(st[0][:6], dtype=float),
+                                                  None, np.array(st[1][:6], dtype=float)))
+                time.sleep(max(0.0, self._rec_period - (t1 - t0)))
+        self._rec_thread = threading.Thread(target=poll, daemon=True)
+        self._rec_thread.start()
+        print(f'joint log: measured joints polled from the controller (SDK get_joint_states, '
+              f'{self.log_cfg["sdk_rate_hz"]:.0f} Hz)')
+
     def _rec_start(self):
         with self._lock:
             self._rec_t0 = time.monotonic()
             self._rec, self._trace = [], []
+            self._rec_sdk = [] if self.sdk_rec is not None else None
             self._rec_wall = datetime.now()
 
     def _rec_stop(self):
         with self._lock:
             samples, trace = self._rec or [], self._trace or []
-            self._rec, self._trace = None, None
-        return samples, trace
+            sdk = self._rec_sdk
+            self._rec, self._trace, self._rec_sdk = None, None, None
+        if sdk:                                 # real arm: the polled measured joints are the log
+            return sdk, trace, samples
+        return samples, trace, None
 
-    def _rec_save(self, robo, plano, samples, trace, result):
+    def _rec_save(self, robo, plano, samples, trace, result, samples_ros=None):
         """One JSON file per plan that moved the arm; its path in robo['registo_juntas']."""
         if not self.log_cfg['joints']:
             return None
@@ -1030,12 +1099,14 @@ class ExecutorRobo:
             os.makedirs(folder, exist_ok=True)
             path = os.path.join(folder, self._rec_wall.strftime('jogada_%Y%m%d_%H%M%S_%f')[:-3] + '.json')
             with open(path, 'w') as f:
-                json.dump(joint_log(header, samples, self._rec_t0, trace), f)
+                json.dump(joint_log(header, samples, self._rec_t0, trace, samples_ros,
+                                    'sdk_get_joint_states' if samples_ros is not None else '/joint_states'), f)
         except OSError as e:
             robo['registo_juntas_erro'] = str(e)
             return None
         robo['registo_juntas'] = path
         robo['amostras_juntas'] = len(samples)
+        robo['fonte_juntas'] = 'sdk_get_joint_states' if samples_ros is not None else '/joint_states'
         return path
 
     def _executar(self, plano, robo, t0):
@@ -1223,6 +1294,14 @@ class ExecutorRobo:
         self._fechado = True
         if getattr(self, 'sdk', None) is not None:
             self.sdk.disconnect()
+        if getattr(self, 'sdk_rec', None) is not None:
+            rec, self.sdk_rec = self.sdk_rec, None      # stops the polling thread
+            if getattr(self, '_rec_thread', None) is not None:
+                self._rec_thread.join(timeout=1.0)
+            try:
+                rec.disconnect()
+            except Exception:
+                pass
         try:
             self._executor.shutdown(timeout_sec=1.0)
         except Exception:
@@ -1269,7 +1348,8 @@ def main(args=None):
     if r.robo.get('home'):
         print(f"home: max deviation {r.robo['home']['desvio_max_graus']:.3f} deg from the home configuration")
     if r.robo.get('registo_juntas'):
-        print(f"joint log: {r.robo['registo_juntas']} ({r.robo['amostras_juntas']} samples)")
+        print(f"joint log: {r.robo['registo_juntas']} ({r.robo['amostras_juntas']} samples from "
+              f"{r.robo['fonte_juntas']})")
     ex.fechar()
     return 0 if r.ok else 1
 

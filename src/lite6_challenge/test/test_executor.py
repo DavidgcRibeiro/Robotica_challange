@@ -255,3 +255,14 @@ def test_joint_moves_to_home_respect_the_reduced_tcp_speed():
     assert length / t <= 0.075 * 1.01                   # mean fingertip speed within the limit
     assert t >= np.max(np.abs(qh - q_far)) / 0.35 - 1e-9
     assert E.joint_move_time(b, qh, qh, E.fk_lw1, 0.075) == 3.0
+
+
+def test_joint_log_keeps_both_sources_on_the_real_arm():
+    sdk = [(1.0 + k * 0.01, np.full(6, k * 0.001), None, np.full(6, 0.1)) for k in range(101)]
+    ros = [(1.0 + k * 0.1, np.full(6, k * 0.01), None) for k in range(11)]      # 10 Hz
+    d = E.joint_log({}, sdk, 1.0, [], samples_ros=ros, source='sdk_get_joint_states')
+    assert d['amostras']['fonte'] == 'sdk_get_joint_states' and d['amostras']['n'] == 101
+    assert d['amostras']['qd'][0] == [0.1] * 6                  # measured velocities kept
+    assert d['amostras_joint_states']['n'] == 11 and 'qd' not in d['amostras_joint_states']
+    assert d['amostras']['t'][-1] == 1.0
+

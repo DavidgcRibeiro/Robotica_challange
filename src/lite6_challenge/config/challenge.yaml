@@ -4,7 +4,7 @@
 
 board:
   squares: 3
-  square_size: 0.060          # tabuleiro oficial: 54 mm livres + linha de 6 mm (centro a centro)
+  square_size: 0.056          # centro a centro: 0.056 tabuleiro do laboratorio (52 + 4), 0.060 oficial (54 + 6)
   # Board frame (same as lite6_tictactoe): origin at the centre of the grid, ON the table;
   # x from the robot outwards, y to the robot's left (a-file), z up.
   # Cell (file i, rank j), counted from 0: centre x = (j - 1)*s, y = (1 - i)*s.
@@ -86,3 +86,6 @@ session:                      # FR-01: sessao segura (session.py); no robo real 
 log:                          # T-03, T-05, T-06: angulos de junta medidos em cada jogada
   joints: true
   folder: ~/shared/logs/juntas  # um JSON por jogada (jogada_AAAAMMDD_HHMMSS_mmm.json)
+  real_source: sdk            # robo real: 'sdk' = juntas MEDIDAS pedidas ao controlador (get_joint_states);
+                              # 'joint_states' = so o topico do ROS (10 Hz no lab real)
+  sdk_rate_hz: 100            # frequencia dos pedidos ao controlador
