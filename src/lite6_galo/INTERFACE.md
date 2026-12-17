@@ -77,6 +77,19 @@ Na sessão (forma reduzida), no `play --modo 1` (ou na janela): duas jogadas leg
 docente; uma posição a uma jogada do fim com `carregar F.json`; e `vazio x2` seguido de
 `pegar x2 CASA` para o pedido de preensão num lugar vazio.
 
+## Analisar um registo (T-08 d, T-06)
+
+`ros2 run lite6_galo analisar_registo [FICHEIRO ou PASTA]` lê um `sessao_*.jsonl` (por defeito o
+mais recente de `logs/`; a `gui` escreve em `~/shared/logs`) e mostra:
+
+- **a sessão jogada a jogada** (T-08 d): quem jogou, o que escreveu, aceite ou recusada e porquê
+  (e se houve movimento), o plano, cada movimento do robô com o código de retorno do controlador e
+  as juntas finais (graus), a garra, σmin, paragens e recuos, e o tabuleiro depois de cada jogada;
+- **os tempos do T-06**: tempo de ciclo (jogada da pessoa → home; inclui a pausa de segurança),
+  tempo de execução do robô, e a dispersão da configuração home entre jogadas (< 0.5° por junta).
+
+`--breve` dá uma linha por jogada; `--csv F` escreve a tabela das jogadas do robô para o relatório.
+
 ## O jogo
 - X começa; X e O alternam; só em casas vazias.
 - 3 em linha (fila, coluna ou diagonal) ganha; 9 casas cheias sem vencedor é empate.

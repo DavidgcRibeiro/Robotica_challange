@@ -25,6 +25,7 @@ setup(
             'play = lite6_galo.play:main',
             'run_casos = lite6_galo.run_casos:main',
             'run_t07 = lite6_galo.run_t07:main',
+            'analisar_registo = lite6_galo.analisar_registo:main',
             'gui = lite6_galo.gui:main',
         ],
     },
