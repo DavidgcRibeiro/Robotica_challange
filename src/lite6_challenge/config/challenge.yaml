@@ -4,7 +4,7 @@
 
 board:
   squares: 3
-  square_size: 0.060          # tabuleiro do laboratorio: 52 mm livres + linha de 4 mm (centro a centro)
+  square_size: 0.060          # tabuleiro oficial: 54 mm livres + linha de 6 mm (centro a centro)
   # Board frame (same as lite6_tictactoe): origin at the centre of the grid, ON the table;
   # x from the robot outwards, y to the robot's left (a-file), z up.
   # Cell (file i, rank j), counted from 0: centre x = (j - 1)*s, y = (1 - i)*s.
@@ -48,10 +48,15 @@ speeds:
   v_pico: 0.100
   v_contacto: 0.020
 
-home:                         # pose de repouso (FR-01), no referencial do tabuleiro: ponta dos dedos
-  x: -0.10                    # 10 cm do centro do tabuleiro para o lado do robo (fora da grelha)
+home:                         # FR-01, T-06: configuracao FIXA das juntas (graus), igual em todas as jogadas
+  q_deg: [0.0, -39.81, 8.65, 0.0, 48.45, 0.0]
+                              # ferramenta vertical, ponta dos dedos em (100, 0, 160) mm na base:
+                              # atras da grelha (2 cm da 1a fila com o tabuleiro a 210 mm da base),
+                              # sigma_min 0.070 (longe da singularidade do punho)
+  # sem q_deg, a home e o ponto (x, y, h) no referencial do tabuleiro (antiga):
+  x: -0.10
   y: 0.0
-  h: 0.150                    # 15 cm acima da mesa
+  h: 0.150
 
 gripper:                      # garra Lite (executor.py)
   open: 0.0089                # finger_joint1 aberto (Gazebo, xarm_gazebo/LAB.md)
@@ -66,3 +71,18 @@ safety:                       # FR-07, FR-08 (executor.py, conditioning.py)
                               #   direcao perdida (inclinar a ferramenta); a descida vertical nao pede
   max_singular_projection: 0.2  # fracao do movimento na direcao perdida acima da qual se aborta
   stop_robot_state: false     # true: a paragem tambem poe o controlador em estado 4 (so robo real)
+
+session:                      # FR-01: sessao segura (session.py); no robo real pelo SDK do xArm
+  reduced_mode: true          # modo reduzido: so se levanta com autorizacao do docente
+  reduced_tcp_speed: 0.150    # m/s, tem de ser >= v_pico (verificado no arranque)
+  reduced_joint_speed_deg: 60 # graus/s
+  # fronteira do TCP: a caixa de todas as poses do jogo (casas, reservas, home) com margens;
+  # o controlador recebe-a para o SEU TCP, o planeador verifica a ponta dos dedos
+  boundary_margin_xy: 0.050   # m
+  boundary_margin_below: 0.010  # m abaixo da pose mais baixa (h_grasp): nao deixa ir a mesa
+  boundary_margin_above: 0.080  # m acima da mais alta (home)
+  controller_tcp_offset: null # [x, y, z] m do TCP do controlador; null: le-se do controlador
+
+log:                          # T-03, T-05, T-06: angulos de junta medidos em cada jogada
+  joints: true
+  folder: ~/shared/logs/juntas  # um JSON por jogada (jogada_AAAAMMDD_HHMMSS_mmm.json)

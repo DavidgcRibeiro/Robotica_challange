@@ -34,8 +34,8 @@ def at_home(b):
 def test_home_is_reachable_and_off_the_grid(name, b):
     q = at_home(b)
     assert q is not None
-    hm = b.cfg['home']
-    assert abs(hm['x']) > 1.5 * b.square_size     # not over the grid
+    tip_tab = np.linalg.inv(b.T_base_tab) @ np.r_[E.home_point(b), 1.0]
+    assert tip_tab[0] < -1.5 * b.square_size       # behind the grid, on the robot's side
     assert np.linalg.norm(E.tip_of(b, q, E.fk_lw1) - E.home_point(b)) < 1e-6
 
 
@@ -165,7 +165,8 @@ def test_game_moves_pass_the_directional_policy(name, b):
         for dst in all_squares():
             prog = E.plan_program(b, [(src, dst, 'colocar')], qh, E.ik_lw2, E.fk_lw1,
                                   policy=_policy('direcional'))
-            assert all(s.sigma for s in prog.solved if isinstance(s, E.Segment))
+            assert all(s.sigma for s in prog.solved
+                       if isinstance(s, E.Segment) and s.label != E.HOME_LABEL)
 
 
 def test_retreat_from_a_low_pose_goes_straight_up_then_home():
@@ -179,3 +180,78 @@ def test_retreat_from_a_low_pose_goes_straight_up_then_home():
         tip = E.tip_of(b, qq, E.fk_lw1)
         assert np.linalg.norm((tip - p_low)[:2]) < 1e-4
     assert np.linalg.norm(E.tip_of(b, home.q[-1], E.fk_lw1) - E.home_point(b)) < 1e-6
+
+
+# --------------------------------------------------------------------------- FR-01, T-06: home
+@pytest.mark.parametrize('name,b', boards())
+def test_home_is_a_fixed_configuration_with_the_tool_vertical(name, b):
+    q = E.home_q(b)
+    assert q is not None and len(q) == 6
+    T = E.fk_lw1(q)
+    assert T[:3, 2] @ np.array([0.0, 0.0, -1.0]) > math.cos(math.radians(0.05))   # tool down
+    from lite6_challenge.conditioning import sigma_min
+    assert sigma_min(q) > 3 * b.cfg['safety']['sigma_abort']      # far from the singularity
+
+
+@pytest.mark.parametrize('name,b', boards())
+def test_every_plan_ends_exactly_at_the_home_configuration(name, b):
+    """T-06: the spread of the home configuration must be < 0.5 deg per joint, so every plan
+    ends with the very same joint angles, whatever wrist solution the last line ended on."""
+    qh = E.home_q(b)
+    for q0 in (qh, qh + np.radians([0.3, -0.2, 0.2, 0.4, -0.3, 0.4])):   # also from near home
+        for o, d in (('x1', 'a1'), ('o4', 'c3'), ('x5', 'b2')):
+            prog = E.plan_program(b, [(o, d, 't')], q0, E.ik_lw2, E.fk_lw1,
+                                  policy=E.safety_policy(b))
+            last = [x for x in prog.solved if isinstance(x, E.Segment)][-1]
+            assert np.max(np.abs(last.q[-1] - qh)) < 1e-9
+
+
+def test_home_config_segment():
+    qh = np.radians([0, -39.81, 8.65, 0, 48.45, 0])
+    assert E.home_config_segment(qh, qh) is None
+    seg = E.home_config_segment(qh + 1e-4, qh)
+    assert seg.label == E.HOME_LABEL and np.allclose(seg.q[-1], qh) and seg.t[-1] >= 0.3
+    big = E.home_config_segment(qh + np.array([0, 0, 0, 1.2, 0, 0]), qh)
+    assert big.t[-1] == pytest.approx(1.2 / 0.6)                   # at 0.6 rad/s
+
+
+@pytest.mark.parametrize('name,b', boards())
+def test_every_plan_stays_inside_the_tcp_boundary(name, b):
+    from lite6_challenge.session import software_boundary
+    box = software_boundary(b, E.home_point(b))
+    for o, d in (('x1', 'a1'), ('o4', 'c3'), ('x5', 'c1'), ('o1', 'a3')):
+        prog = E.plan_program(b, [(o, d, 't')], E.home_q(b), E.ik_lw2, E.fk_lw1)
+        assert E.outside_boundary(b, prog, box, E.fk_lw1) is None
+    # a boundary that cuts the supply off refuses the plan, naming the segment
+    small = list(box)
+    small[2] = 0.05 + b.T_base_tab[1, 3]            # y_max: the X supply (y = +140 mm) is out
+    prog = E.plan_program(b, [('x1', 'a1', 't')], E.home_q(b), E.ik_lw2, E.fk_lw1)
+    label, step, p = E.outside_boundary(b, prog, small, E.fk_lw1)
+    assert 'x1' in label and step == 0 and p[1] > small[2]
+
+
+# --------------------------------------------------------------------------- T-03, T-05: joint log
+def test_joint_log_format():
+    import json
+    samples = [(10.0, np.zeros(6), 0.008), (10.01, np.full(6, 0.1234567), None)]
+    trace = [{'acao': 'down', 'tipo': 'linha', 't_inicio': 0.0, 't_fim': 0.01, 'codigo': 0,
+              'comandado': {'t': [0.01], 'q': [[0.1] * 6]}}]
+    d = E.joint_log({'formato': 'x'}, samples, 10.0, trace)
+    assert d['amostras']['t'] == [0.0, 0.01] and d['amostras']['n'] == 2
+    assert d['amostras']['q'][1] == [0.123457] * 6
+    assert d['amostras']['garra'] == [0.008, None]
+    assert d['segmentos'] is trace and d['formato'] == 'x'
+    json.dumps(d)                                   # all of it is JSON
+
+
+def test_joint_moves_to_home_respect_the_reduced_tcp_speed():
+    b = boards()[0][1]
+    qh = E.home_q(b)
+    q_far = np.radians([90, 30, 60, 0, 30, 0])          # arm turned to the side, stretched out
+    t = E.joint_move_time(b, q_far, qh, E.fk_lw1, v_tip_max=0.075)
+    n = 200
+    tips = [E.tip_of(b, q_far + (qh - q_far) * k / n, E.fk_lw1) for k in range(n + 1)]
+    length = sum(np.linalg.norm(tips[k + 1] - tips[k]) for k in range(n))
+    assert length / t <= 0.075 * 1.01                   # mean fingertip speed within the limit
+    assert t >= np.max(np.abs(qh - q_far)) / 0.35 - 1e-9
+    assert E.joint_move_time(b, qh, qh, E.fk_lw1, 0.075) == 3.0

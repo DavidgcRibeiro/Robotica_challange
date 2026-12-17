@@ -8,8 +8,12 @@ Contract (lite6_galo/plan.py, INTERFACE.md):
       has no solution, nothing moves: Resultado(ok=False, moveu=False).
     * FR-09: if something fails after the arm started moving, Resultado(ok=False, moveu=True):
       the real board is then uncertain.
-    * FR-01: the arm ends every plan at home.
+    * FR-01: a safe session is opened at start-up (session.py) and the arm goes to the home
+      CONFIGURATION (config home.q_deg: fixed joint angles, T-06); every plan ends there.
     * FR-10: `robo` carries the joint configurations and the controller's return codes.
+    * T-03/T-05/T-06: the measured joint angles of every plan (all of /joint_states while it
+      runs), with the commanded trajectory of every segment and its start/end times, go to one
+      JSON file per plan (config log.folder); `robo['registo_juntas']` gives its path.
 
 One pick-and-place (both 'colocar' and 'recolher'), tip of the fingers, heights from
 config/challenge.yaml (h_voo is derived: the carried mark clears the marks already played):
@@ -40,16 +44,20 @@ Stand-alone, to test without the game:
     ros2 run lite6_challenge pick_place x1 b2 [--registration FILE] [--gripper sim|real|none]
                                               [--robot-ip IP]   (real: default $ROBOT_IP)
 """
+import json
 import math
 import os
 import sys
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 
 import numpy as np
 
 from lite6_challenge.board import Board, all_squares, rot_x_pi, rot_z, transform
 from lite6_challenge.conditioning import SingularMotion, check_step, sigma_min
+from lite6_challenge.session import (SafeSession, SessionError, check_speeds, inside,
+                                     session_config, software_boundary)
 
 JOINT_NAMES = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6']
 # goal not accepted (-100, ours) or INVALID_GOAL (-1, FollowJointTrajectory): refused before moving
@@ -87,11 +95,35 @@ class Grip:
 YAWS_DEG = (0, 90, -90, 45, -45, 135, -135, 180)
 
 
+def home_q(board):
+    """The home configuration (FR-01, T-06), rad: config home.q_deg. Fixed joint angles, so that
+    home is the same configuration every time (spread < 0.5 deg per joint) and does not depend on
+    the registration. None when the config only gives a Cartesian home (x, y, h)."""
+    q = board.cfg.get('home', {}).get('q_deg')
+    return None if q is None else np.radians(np.asarray(q, dtype=float))
+
+
 def home_point(board):
-    """Home (FR-01) in the base frame: config `home` is (x, y, h) in the board frame."""
+    """Home (FR-01) fingertip in the base frame: of home.q_deg when given; else config home
+    (x, y, h) in the board frame."""
+    q = home_q(board)
+    if q is not None:
+        return tip_of(board, q, fk_lw1)
     hm = board.cfg.get('home', {'x': -0.10, 'y': 0.0, 'h': 0.15})
     p = np.array([float(hm['x']), float(hm['y']), float(hm['h'])])
     return board.T_base_tab[:3, :3] @ p + board.T_base_tab[:3, 3]
+
+
+def home_yaw(board):
+    """Tool yaw (rad, as in Line.yaw: about the vertical, from the board's x + tool yaw) of the
+    home configuration; 0 for a Cartesian home."""
+    q = home_q(board)
+    if q is None:
+        return 0.0
+    R = fk_lw1(q)[:3, :3]
+    B = board.T_base_tab[:3, :3]
+    a = math.atan2(R[1, 0], R[0, 0]) - math.atan2(B[1, 0], B[0, 0]) - board.tool_yaw
+    return math.atan2(math.sin(a), math.cos(a))
 
 
 def pick_place_actions(board, origin, destination, what='', yaw_pick=0.0, yaw_place=None):
@@ -269,12 +301,20 @@ class Program:
     yaws: list = field(default_factory=list)         # tool yaw chosen for each step (deg)
 
 
-def plan_program(board, steps, q0, ik, fk, yaws_deg=YAWS_DEG, policy=None):
+HOME_LABEL = 'home configuration'
+
+
+def plan_program(board, steps, q0, ik, fk, yaws_deg=YAWS_DEG, policy=None, q_home='config'):
     """The whole plan solved before anything moves (FR-07), from joint angles q0 at home.
 
     steps: [(origin, destination, label)]. Opens the gripper first, then each pick-and-place with
-    the first tool yaw of yaws_deg that the arm can do, then back home. Raises Unreachable with
-    .step set (None for home) when a step has no yaw that works."""
+    the first tool yaw of yaws_deg that the arm can do, then back home: a straight line to the
+    home point and, when the line ends on another wrist solution than the home configuration
+    q_home (default: config home.q_deg), a joint move in place to exactly q_home. Raises
+    Unreachable with .step set (None for home) when a step has no yaw that works."""
+    if isinstance(q_home, str):
+        q_home = home_q(board)
+    hyaw = home_yaw(board)
     prog = Program()
     q, p, yaw = np.asarray(q0, float), tip_of(board, q0, fk), 0.0
     prog.actions.append(Grip('open', 'open at home'))
@@ -307,7 +347,7 @@ def plan_program(board, steps, q0, ik, fk, yaws_deg=YAWS_DEG, policy=None):
                     for yd in (yp,) + tuple(y for y in yaws_deg if y != yp):
                         place = place_actions(board, d, tag, math.radians(yd))
                         if last:
-                            place.append(Line(home_point(board), v_fast, 'back to home', 0.0))
+                            place.append(Line(home_point(board), v_fast, 'back to home', hyaw))
                         try:
                             sol_d, qb, pb, yb = solve_actions(board, place, qa_start, pa, ya, ik,
                                                               policy)
@@ -337,12 +377,71 @@ def plan_program(board, steps, q0, ik, fk, yaws_deg=YAWS_DEG, policy=None):
         prog.step_of += [None if getattr(a, 'label', '') == 'back to home' else k for a in acts]
         prog.yaws.append(yy)
     if not steps:
-        acts = [Line(home_point(board), v_fast, 'back to home', 0.0)]
+        acts = [Line(home_point(board), v_fast, 'back to home', hyaw)]
         sol, *_ = solve_actions(board, acts, q, p, yaw, ik, policy)
         prog.actions += acts
         prog.solved += sol
         prog.step_of.append(None)
+    if q_home is not None:
+        last_q = next(x.q[-1] for x in reversed(prog.solved) if isinstance(x, Segment))
+        seg = home_config_segment(last_q, q_home)
+        if seg is not None:
+            prog.actions.append(Turn(HOME_LABEL))
+            prog.solved.append(seg)
+            prog.step_of.append(None)
     return prog
+
+
+def home_config_segment(q_from, q_home, qdot=0.6, tol=1e-6):
+    """A joint move from q_from (at the home point) to exactly the home configuration; None when
+    already there. Usually a few hundredths of a degree; half a turn of joints 4 and 6 when the
+    line ended on the twin wrist solution."""
+    span = float(np.max(np.abs(np.asarray(q_home, float) - np.asarray(q_from, float))))
+    if span < tol:
+        return None
+    return Segment(HOME_LABEL, [np.asarray(q_home, float)], [max(0.3, span / qdot)])
+
+
+def outside_boundary(board, prog, box, fk):
+    """First planned fingertip point of a Program outside the TCP boundary box (m):
+    (label, step, point) or None."""
+    for i, item in enumerate(prog.solved):
+        if not isinstance(item, Segment):
+            continue
+        for q in item.q:
+            p = tip_of(board, q, fk)
+            if not inside(box, p):
+                return item.label, prog.step_of[i], p
+    return None
+
+
+def joint_move_time(board, q0, q1, fk, v_tip_max, qdot_max=0.35, t_min=3.0, n=60):
+    """Duration of a joint-space move q0 -> q1 (joints interpolated linearly by the controller)
+    such that no joint turns faster than qdot_max and the fingertip and the flange do not go
+    faster than v_tip_max on average: the reduced mode limits the TCP speed, and a joint move
+    with the arm stretched out can easily exceed it."""
+    q0, q1 = np.asarray(q0, float), np.asarray(q1, float)
+    length = 0.0
+    prev = None
+    for k in range(n + 1):
+        T = fk(q0 + (q1 - q0) * k / n)
+        pts = (T[:3, 3], T[:3, 3] + T[:3, :3] @ np.array([0.0, 0.0, board.tcp_offset]))
+        if prev is not None:
+            length += max(float(np.linalg.norm(a - b)) for a, b in zip(pts, prev))
+        prev = pts
+    return max(t_min, float(np.max(np.abs(q1 - q0))) / qdot_max, length / v_tip_max)
+
+
+def joint_log(header, samples, t0, trace):
+    """The joint log of one plan as a dict (written as JSON): header fields, the segments
+    (commanded trajectory, start/end times, return codes) and the measured samples, times in s
+    from t0."""
+    t = [round(s[0] - t0, 4) for s in samples]
+    q = [[round(float(v), 6) for v in s[1]] for s in samples]
+    g = [None if s[2] is None else round(float(s[2]), 6) for s in samples]
+    out = dict(header)
+    out.update({'segmentos': trace, 'amostras': {'t': t, 'q': q, 'garra': g, 'n': len(t)}})
+    return out
 
 
 def ik_lw2(T, q_near):
@@ -389,6 +488,13 @@ SINGULAR = -201         # our code: aborted by the runtime conditioning monitor 
 OPERATOR_TOPIC = '/lite6_galo/operador'      # std_msgs/String: 'parar' | 'reativar'
 
 
+def log_config(board):
+    lg = dict(board.cfg.get('log', {}))
+    lg.setdefault('joints', True)
+    lg.setdefault('folder', '~/shared/logs/juntas')
+    return lg
+
+
 def safety_policy(board):
     """The `safety` section of the config, with defaults."""
     s = dict(board.cfg.get('safety', {}))
@@ -402,6 +508,10 @@ def safety_policy(board):
 class ExecutorRobo:
     """The executor of lite6_galo on the Lite 6 (Gazebo with `lab sim`/`lab sim-lite`, or the real arm
     with `lab real`).
+
+    Start-up (FR-01): the safe session is opened (session.py: on the real arm errors cleared,
+    motion enabled, reduced mode and TCP boundary set and read back; in Gazebo only the checks of
+    the planner) and the arm goes to the home configuration. Pass sessao=False to skip both.
 
     Safety (FR-07, FR-08):
       * every point of every planned line is checked for conditioning before anything moves
@@ -419,7 +529,7 @@ class ExecutorRobo:
 
     def __init__(self, registration=None, gripper='sim', config=None, board_world=None,
                  action='/lite6_traj_controller/follow_joint_trajectory', move_home_speed=0.35,
-                 robot_ip=None):
+                 robot_ip=None, sessao=True, real=None):
         import threading
 
         import rclpy
@@ -444,6 +554,13 @@ class ExecutorRobo:
                 from lite6_challenge.goto_square import board_in_base_from_world
                 self.board.T_base_tab = board_in_base_from_world(*board_world)
         self.policy = safety_policy(self.board)
+        try:
+            check_speeds(self.board)            # v_pico, v_contacto within the reduced mode
+        except SessionError as e:
+            raise SystemExit(f'config refused: {e}')
+        self.log_cfg = log_config(self.board)
+        self.real = (gripper == 'real') if real is None else bool(real)
+        self.robot_ip = robot_ip or os.environ.get('ROBOT_IP')
         self.registration, self.gripper_kind = registration, gripper
         self.move_home_speed = move_home_speed
         self.nome = f'robo ({gripper})'
@@ -460,15 +577,18 @@ class ExecutorRobo:
             rclpy.init()
         self.node = Node('lite6_galo_executor')
         self.q, self.finger, self.t_js = None, None, None
+        self._rec, self._trace = None, None     # joint log of the plan in progress (T-03, T-05)
 
         def on_js(msg):
             pos = dict(zip(msg.name, msg.position))
+            if 'finger_joint1' in pos:
+                self.finger = pos['finger_joint1']
             if all(n in pos for n in JOINT_NAMES):
                 with self._lock:
                     self.q = np.array([pos[n] for n in JOINT_NAMES])
                     self.t_js = time.monotonic()
-            if 'finger_joint1' in pos:
-                self.finger = pos['finger_joint1']
+                    if self._rec is not None:
+                        self._rec.append((self.t_js, self.q, self.finger))
 
         def on_operator(msg):
             cmd = msg.data.strip().lower()
@@ -521,6 +641,28 @@ class ExecutorRobo:
         elif gripper != 'none':
             raise SystemExit("gripper must be 'sim', 'real' or 'none'")
 
+        # home (FR-01): a fixed configuration; the planner keeps every fingertip point inside the
+        # same boundary that the controller gets in the safe session
+        self.q_home = home_q(self.board)
+        if self.q_home is None:
+            self.q_home = ik_lw2(flange_target(self.board, home_point(self.board)), self._q_now())
+            if self.q_home is None:
+                raise SystemExit('home has no IK solution: check `home` in the config')
+        self.home_tip = home_point(self.board)
+        self.fronteira = software_boundary(self.board, self.home_tip)
+        self.sessao, self.home_inicial = None, None
+        if sessao:
+            self.sessao = self.abrir_sessao()
+            self.home_inicial = self.ir_para_home('start-up')
+            if not self.home_inicial['ok']:
+                raise SystemExit(f'could not reach home at start-up: {self.home_inicial["mensagem"]}')
+            if self.sessao.get('fronteira_adiada'):
+                try:
+                    self.sessao['fronteira_em_home'] = self._session.ligar_fronteira()
+                    self.sessao['fronteira_adiada'] = False
+                except SessionError as e:
+                    raise SystemExit(f'safe session: TCP boundary NOT switched on at home: {e}')
+
     # -- plumbing -----------------------------------------------------------------------------
     def _spin(self, seconds):
         time.sleep(seconds)             # the background thread spins
@@ -535,6 +677,27 @@ class ExecutorRobo:
     def _q_now(self):
         with self._lock:
             return None if self.q is None else self.q.copy()
+
+    def _rel(self):
+        """Seconds since the start of the joint log of this plan (None when not logging)."""
+        t0 = getattr(self, '_rec_t0', None)
+        return None if self._trace is None or t0 is None else round(time.monotonic() - t0, 4)
+
+    def _move(self, seg, kind='linha', step=None, monitor='default', info=None):
+        """Send one solved segment and log it (commanded points, start/end times, return code).
+        kind 'linha' (a Cartesian line, monitored for conditioning: FR-07) or 'junta' (a joint
+        move in place: the wrist turning to its twin or into the home configuration; no Cartesian
+        motion is commanded, so the conditioning monitor does not apply)."""
+        if monitor == 'default':
+            monitor = self._runtime_monitor() if kind == 'linha' else None
+        t_start = self._rel()
+        code = self._send(self.arm, JOINT_NAMES, seg.q, seg.t, monitor=monitor, info=info)
+        if self._trace is not None:
+            self._trace.append({'acao': seg.label, 'passo': step, 'tipo': kind,
+                                't_inicio': t_start, 't_fim': self._rel(), 'codigo': code,
+                                'comandado': {'t': [round(float(t), 4) for t in seg.t],
+                                              'q': [[round(float(v), 6) for v in q] for q in seg.q]}})
+        return code
 
     @staticmethod
     def _wait_future(fut, timeout):
@@ -662,6 +825,62 @@ class ExecutorRobo:
             self.sdk.stop_lite6_gripper()       # open: power off the gripper (closed stays powered)
         return True, ''
 
+    # -- safe session and home (FR-01) ------------------------------------------------------------
+    def abrir_sessao(self):
+        """FR-01: open the safe session; returns the report. On the real arm through the SDK
+        (session.SafeSession); in Gazebo there is no controller to configure, and only the
+        planner's checks apply (speeds within the reduced mode, TCP boundary)."""
+        box_mm = [round(v * 1000.0, 1) for v in self.fronteira]
+        if not self.real:
+            rep = {'modo': 'simulacao', 'aberta': True, 'fronteira_tcp_software_mm': box_mm,
+                   'nota': 'Gazebo: no controller session; speeds checked against the reduced mode '
+                           'and every planned fingertip point against the TCP boundary'}
+            print(f'safe session (simulation): planner checks only, TCP boundary {box_mm} mm')
+            return rep
+        sdk = self.sdk
+        if sdk is None:
+            if not self.robot_ip:
+                raise SystemExit('real arm: give --robot-ip or set ROBOT_IP (in .env) for the safe session')
+            try:
+                from xarm.wrapper import XArmAPI
+            except ImportError:
+                raise SystemExit('the safe session needs the xArm SDK: pip install --break-system-packages '
+                                 'xarm-python-sdk (again after a new container)')
+            sdk = self.sdk = XArmAPI(self.robot_ip, is_radian=True)
+            if not sdk.connected:
+                raise SystemExit(f'could not connect to the controller at {self.robot_ip}')
+        try:
+            self._session = SafeSession(sdk, self.board, self.home_tip)
+            rep = self._session.open()
+        except SessionError as e:
+            raise SystemExit(f'safe session NOT opened, nothing will move: {e}')
+        rep['fronteira_tcp_software_mm'] = box_mm
+        return rep
+
+    def _home_check(self, settle=2.0):
+        """The measured configuration once the arm is still, against the home configuration (T-06)."""
+        self._wait_still(settle)
+        q = self._q_now()
+        d = np.degrees(q - self.q_home)
+        return {'q_graus': [round(float(v), 3) for v in np.degrees(q)],
+                'desvio_graus': [round(float(v), 3) for v in d],
+                'desvio_max_graus': round(float(np.max(np.abs(d))), 3)}
+
+    def ir_para_home(self, motivo=''):
+        """Go to the home configuration (start-up, after reativar()); returns a report."""
+        out = {'motivo': motivo, 'segmentos': []}
+        ok, dt, msg = self.recuar_para_home(out)
+        out.update({'ok': ok, 'tempo_s': round(dt, 2), 'mensagem': msg})
+        if ok:
+            out.update(self._home_check())
+            print(f'home ({motivo}): {msg} in {dt:.1f} s; joints {out["q_graus"]} deg, '
+                  f'max deviation {out["desvio_max_graus"]:.3f} deg')
+        return out
+
+    def na_home(self, q=None, tol_deg=0.1):
+        q = self._q_now() if q is None else q
+        return q is not None and float(np.max(np.abs(np.degrees(q - self.q_home)))) < tol_deg
+
     # -- operator stop (FR-08) -----------------------------------------------------------------
     def parar(self, origem='operador'):
         """Stop all motion now and stay stopped until reativar(). Safe from any thread."""
@@ -706,7 +925,7 @@ class ExecutorRobo:
         if h_now < b.h_voo - 0.002:
             up = tip + (b.T_base_tab[:3, :3] @ np.array([0.0, 0.0, b.h_voo - h_now]))
             lines.append(Line(up, float(sp['v_contacto']), 'retreat: straight up', yaw_now))
-        lines.append(Line(home_point(b), float(sp['v_pico']), 'retreat: to home', 0.0))
+        lines.append(Line(home_point(b), float(sp['v_pico']), 'retreat: to home', home_yaw(b)))
         try:
             sol, *_ = solve_actions(b, lines, q0, tip, yaw_now, ik_lw2, self.policy)
         except Unreachable:
@@ -714,24 +933,33 @@ class ExecutorRobo:
         return sol
 
     def recuar_para_home(self, robo=None):
-        """Back to home after a fault (FR-07) or after reativar(); returns (ok, seconds, message)."""
+        """Back to the home configuration after a fault (FR-07), after reativar() or at start-up;
+        returns (ok, seconds, message). From below the flight height with the tool vertical:
+        straight up, straight to the home point, then into the home configuration; otherwise
+        (tool not vertical, or nothing plannable) one joint move."""
         t0 = time.monotonic()
         q0 = self._q_now()
         if q0 is None:
             return False, 0.0, 'no joint states'
-        if np.linalg.norm(tip_of(self.board, q0, fk_lw1) - home_point(self.board)) < 0.005:
+        if self.na_home(q0):
             return True, 0.0, 'already at home'
-        sol = self._retreat_program(q0)
-        if sol is None:                     # not vertical or not plannable: joint-space move up
-            q_home = ik_lw2(flange_target(self.board, home_point(self.board)), q0)
-            if q_home is None:
-                return False, 0.0, 'home has no IK solution'
-            span = float(np.max(np.abs(q_home - q0)))
-            segs = [Segment('retreat: joint move to home', [q_home], [max(3.0, span / self.move_home_speed)])]
+        if np.linalg.norm(tip_of(self.board, q0, fk_lw1) - self.home_tip) < 0.005:
+            segs = [(home_config_segment(q0, self.q_home), 'junta')]
         else:
-            segs = sol
-        for seg in segs:
-            code = self._send(self.arm, JOINT_NAMES, seg.q, seg.t, monitor=self._runtime_monitor())
+            sol = self._retreat_program(q0)
+            if sol is None:                 # not vertical or not plannable: joint-space move
+                v_tip = 0.5 * float(session_config(self.board)['reduced_tcp_speed'])
+                t = joint_move_time(self.board, q0, self.q_home, fk_lw1, v_tip, self.move_home_speed)
+                segs = [(Segment('retreat: joint move to home', [self.q_home], [t]), 'junta')]
+            else:
+                segs = [(x, 'linha') for x in sol]
+                last = home_config_segment(sol[-1].q[-1], self.q_home)
+                if last is not None:
+                    segs.append((last, 'junta'))
+        for seg, kind in segs:
+            if seg is None:
+                continue
+            code = self._move(seg, kind)
             if robo is not None:
                 robo['segmentos'].append({'acao': seg.label, 'q_fim': [float(v) for v in seg.q[-1]],
                                           'codigo': code})
@@ -749,29 +977,86 @@ class ExecutorRobo:
         if self._stop.is_set():
             return Resultado(ok=False, moveu=False, motivo='stopped by the operator: re-enable first',
                              robo=robo)
+        self._rec_start()
         try:
-            return self._executar(plano, robo, t0)
+            r = self._executar(plano, robo, t0)
         except KeyboardInterrupt:           # Ctrl+C in the terminal is an operator stop
             self.parar('Ctrl+C')
-            return Resultado(ok=False, moveu=True, motivo='stopped by the operator (Ctrl+C)', robo=robo)
+            r = Resultado(ok=False, moveu=True, motivo='stopped by the operator (Ctrl+C)', robo=robo)
+        finally:
+            samples, trace = self._rec_stop()
+        if r.moveu:
+            self._rec_save(robo, plano, samples, trace, r)
+        return r
+
+    # -- joint log (T-03, T-05, T-06) ------------------------------------------------------------
+    def _rec_start(self):
+        with self._lock:
+            self._rec_t0 = time.monotonic()
+            self._rec, self._trace = [], []
+            self._rec_wall = datetime.now()
+
+    def _rec_stop(self):
+        with self._lock:
+            samples, trace = self._rec or [], self._trace or []
+            self._rec, self._trace = None, None
+        return samples, trace
+
+    def _rec_save(self, robo, plano, samples, trace, result):
+        """One JSON file per plan that moved the arm; its path in robo['registo_juntas']."""
+        if not self.log_cfg['joints']:
+            return None
+        b = self.board
+        header = {
+            'formato': 'lite6_challenge/juntas v1',
+            'inicio': self._rec_wall.isoformat(timespec='milliseconds'),
+            'juntas': JOINT_NAMES, 'unidades': 'rad; t em s desde o inicio',
+            'executor': self.nome, 'registo_tabuleiro': self.registration,
+            'T_base_tab': np.round(b.T_base_tab, 6).tolist(),
+            'tcp_offset': b.tcp_offset,
+            'velocidades': dict(b.cfg['speeds']),
+            'alturas': {'h_grasp': b.height('h_grasp'), 'h_release': b.height('h_release'),
+                        'h_wait': b.height('h_wait'), 'h_voo': b.h_voo},
+            'q_home_graus': [round(float(v), 3) for v in np.degrees(self.q_home)],
+            'plano': [{'tipo': getattr(p, 'tipo', None), 'marca': getattr(p, 'marca', None),
+                       'origem': getattr(p, 'origem', None), 'destino': getattr(p, 'destino', None)}
+                      for p in plano],
+            'resultado': {'ok': result.ok, 'moveu': result.moveu, 'motivo': result.motivo,
+                          'passo': result.passo},
+            'home': robo.get('home'),
+        }
+        folder = os.path.expanduser(self.log_cfg['folder'])
+        try:
+            os.makedirs(folder, exist_ok=True)
+            path = os.path.join(folder, self._rec_wall.strftime('jogada_%Y%m%d_%H%M%S_%f')[:-3] + '.json')
+            with open(path, 'w') as f:
+                json.dump(joint_log(header, samples, self._rec_t0, trace), f)
+        except OSError as e:
+            robo['registo_juntas_erro'] = str(e)
+            return None
+        robo['registo_juntas'] = path
+        robo['amostras_juntas'] = len(samples)
+        return path
 
     def _executar(self, plano, robo, t0):
         Resultado = make_result
         q0 = self._q_now()
 
         # FR-07 / FR-05(b): everything is solved and checked before anything moves. When the arm is
-        # not at home (start-up, after a stop) the plan starts from home and the arm first
-        # retreats there.
-        q_home = ik_lw2(flange_target(self.board, home_point(self.board)), q0)
-        if q_home is None:
-            return Resultado(ok=False, moveu=False, motivo='home has no IK solution', robo=robo)
-        far = np.linalg.norm(tip_of(self.board, q0, fk_lw1) - home_point(self.board)) > 0.01
+        # not at home (after a stop) the plan starts from home and the arm first retreats there.
+        far = not self.na_home(q0, tol_deg=0.5)
         try:
-            prog = plan_program(self.board, steps_from_plan(plano), q_home if far else q0,
-                                ik_lw2, fk_lw1, policy=self.policy)
+            prog = plan_program(self.board, steps_from_plan(plano), self.q_home if far else q0,
+                                ik_lw2, fk_lw1, policy=self.policy, q_home=self.q_home)
         except Unreachable as e:
             return Resultado(ok=False, moveu=False, motivo=f'refused before moving: {e}',
                              passo=getattr(e, 'step', None), robo=robo)
+        out = self.fora_da_fronteira(prog)
+        if out is not None:
+            label, k, p = out
+            return Resultado(ok=False, moveu=False, motivo=f'refused before moving: "{label}" leaves '
+                             f'the TCP boundary at {np.round(p * 1000, 1)} mm (base frame)',
+                             passo=k, robo=robo)
         robo['yaw_garra_graus'] = prog.yaws
         robo['sigma_min_planeado'] = round(min((min(s.sigma) for s in prog.solved
                                                 if isinstance(s, Segment) and s.sigma), default=1.0), 5)
@@ -790,9 +1075,14 @@ class ExecutorRobo:
         for i, item in enumerate(prog.solved):
             k = prog.step_of[i]
             if isinstance(item, Grip):
+                t_g = self._rel()
                 ok, why = self._gripper(item.action)
                 robo['segmentos'].append({'acao': item.label, 'passo': k, 'garra': item.action,
                                           'ok': ok, 'finger_joint1': self.finger})
+                if self._trace is not None:
+                    self._trace.append({'acao': item.label, 'passo': k, 'tipo': 'garra',
+                                        'garra': item.action, 't_inicio': t_g, 't_fim': self._rel(),
+                                        'ok': ok})
                 if not ok:
                     if self._stop.is_set():
                         return Resultado(ok=False, moveu=moved, motivo='stopped by the operator',
@@ -800,12 +1090,14 @@ class ExecutorRobo:
                     return self._fault(robo, f'{item.label}: {why}', k) if moved else \
                         Resultado(ok=False, moveu=False, motivo=f'{item.label}: {why}', passo=k, robo=robo)
                 continue
-            mon = self._runtime_monitor()
+            kind = 'junta' if isinstance(prog.actions[i], Turn) else 'linha'
+            mon = self._runtime_monitor() if kind == 'linha' else None
             info = {}
-            code = self._send(self.arm, JOINT_NAMES, item.q, item.t, monitor=mon, info=info)
+            code = self._move(item, kind, k, monitor=mon, info=info)
             entry = {'acao': item.label, 'passo': k, 'q_fim': [float(v) for v in item.q[-1]],
                      'codigo': code, 'sigma_min_planeado': round(min(item.sigma), 5) if item.sigma else None,
-                     'sigma_min_medido': None if mon.state['min'] == float('inf') else round(mon.state['min'], 5)}
+                     'sigma_min_medido': None if mon is None or mon.state['min'] == float('inf')
+                     else round(mon.state['min'], 5)}
             entry.update(info)
             robo['segmentos'].append(entry)
             if code == STOPPED:
@@ -822,8 +1114,12 @@ class ExecutorRobo:
                 return self._fault(robo, f'{item.label}: aborted, {info.get("monitor")}', k)
             if code != 0:
                 return self._fault(robo, f'{item.label}: controller error {code}', k)
+        robo['home'] = self._home_check()       # T-06: the configuration reached at home
         robo['tempo_s'] = round(time.monotonic() - t0, 1)
         return Resultado(ok=True, moveu=moved, robo=robo)
+
+    def fora_da_fronteira(self, prog):
+        return outside_boundary(self.board, prog, self.fronteira, fk_lw1)
 
     def _fault(self, robo, why, passo):
         """FR-07: abort, retreat to home, report."""
@@ -831,6 +1127,8 @@ class ExecutorRobo:
             return make_result(ok=False, moveu=True, motivo=f'{why} (operator stop)', passo=passo, robo=robo)
         ok, dt, msg = self.recuar_para_home(robo)
         robo['recuo'] = {'ok': ok, 'tempo_s': round(dt, 2), 'mensagem': msg}
+        if ok:
+            robo['home'] = self._home_check()
         where = f'retreated to home in {dt:.1f} s' if ok else f'retreat to home FAILED ({msg})'
         return make_result(ok=False, moveu=True, motivo=f'{why}; {where}', passo=passo, robo=robo)
 
@@ -953,12 +1251,14 @@ def main(args=None):
     p.add_argument('--board-world', nargs=4, type=float, metavar=('X', 'Y', 'Z', 'YAW'),
                    help='Gazebo world pose of the board (spawn_board arguments), when not the default')
     p.add_argument('--gripper', default='sim', choices=('sim', 'real', 'none'))
-    p.add_argument('--robot-ip', default=None, help='gripper real: the arm (default: $ROBOT_IP)')
+    p.add_argument('--robot-ip', default=None, help='real arm: its IP (default: $ROBOT_IP)')
+    p.add_argument('--sem-sessao', action='store_true',
+                   help='do not open the safe session nor go home at start-up (FR-01)')
     a = p.parse_args(args)
 
     from types import SimpleNamespace as Passo_
     ex = ExecutorRobo(registration=a.registration, gripper=a.gripper, board_world=a.board_world,
-                      robot_ip=a.robot_ip)
+                      robot_ip=a.robot_ip, sessao=not a.sem_sessao)
     tipo = 'colocar' if a.origin[0] in 'xo' else 'recolher'
     marca = a.origin[0].upper() if tipo == 'colocar' else a.destination[0].upper()
     r = ex.executar([Passo_(tipo=tipo, marca=marca, origem=a.origin.lower(), destino=a.destination.lower())])
@@ -966,6 +1266,10 @@ def main(args=None):
         print(f"  {s['acao']}: " + (f"code {s['codigo']}" if 'codigo' in s
                                      else f"{s['garra']} {'ok' if s['ok'] else 'FAILED'}"))
     print('OK' if r.ok else f'FAILED (moved: {r.moveu}): {r.motivo}')
+    if r.robo.get('home'):
+        print(f"home: max deviation {r.robo['home']['desvio_max_graus']:.3f} deg from the home configuration")
+    if r.robo.get('registo_juntas'):
+        print(f"joint log: {r.robo['registo_juntas']} ({r.robo['amostras_juntas']} samples)")
     ex.fechar()
     return 0 if r.ok else 1
 
