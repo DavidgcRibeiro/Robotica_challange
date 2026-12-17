@@ -136,6 +136,14 @@ def pick_place_actions(board, origin, destination, what='', yaw_pick=0.0, yaw_pl
             + place_actions(board, destination, f'{what} {origin}->{destination}'.strip(), yaw_place))
 
 
+def v_lift(board):
+    """Speed limit of the vertical lifts (after grasping, after releasing): not an approach, so
+    the velocity law does not bind them; config speeds.v_subida (default v_pico). The corner at
+    the top is still taken at v_canto (apply_velocity_law)."""
+    sp = board.cfg['speeds']
+    return float(sp.get('v_subida', sp['v_pico']))
+
+
 def pick_actions(board, origin, tag, yaw):
     hv, hg = board.h_voo, board.height('h_grasp')
     sp = board.cfg['speeds']
@@ -144,7 +152,7 @@ def pick_actions(board, origin, tag, yaw):
         Line(board.point(origin, hv), v_fast, f'{tag}: above {origin}', yaw),
         Line(board.point(origin, hg), v_slow, f'{tag}: down to grasp {origin}', yaw, contact=True),
         Grip('close', f'{tag}: close on {origin}'),
-        Line(board.point(origin, hv), v_slow, f'{tag}: lift from {origin}', yaw),
+        Line(board.point(origin, hv), v_lift(board), f'{tag}: lift from {origin}', yaw),
     ]
 
 
@@ -157,7 +165,7 @@ def place_actions(board, destination, tag, yaw):
         Line(board.point(destination, hr), v_slow, f'{tag}: down to release {destination}', yaw,
              contact=True),
         Grip('open', f'{tag}: release on {destination}'),
-        Line(board.point(destination, hv), v_slow, f'{tag}: up from {destination}', yaw),
+        Line(board.point(destination, hv), v_lift(board), f'{tag}: up from {destination}', yaw),
     ]
 
 
@@ -197,6 +205,7 @@ class Segment:
     s: list = field(default_factory=list)       # fingertip path length at each point (m)
     qd: list = None                             # joint velocities at the points (velocity law)
     parts: list = None                          # the lines of a chain (apply_velocity_law)
+    v: list = None                              # planned fingertip speed at the points (m/s)
 
 
 class Unreachable(Exception):
@@ -444,7 +453,9 @@ def velocity_settings(board):
     sp = board.cfg['speeds']
     return {'v_pico': float(sp['v_pico']), 'v_contacto': float(sp['v_contacto']),
             'a_max': float(sp.get('a_max', 0.25)), 'qdot_max': float(sp.get('qdot_max', 0.6)),
-            'settle': float(sp.get('settle', 0.008))}
+            'settle': float(sp.get('settle', 0.008)),
+            'fator_contacto': float(sp.get('fator_contacto', 0.95)),
+            'v_canto': float(sp.get('v_canto', sp['v_contacto']))}
 
 
 def apply_velocity_law(prog, board, fk=None):
@@ -478,11 +489,23 @@ def apply_velocity_law(prog, board, fk=None):
         lines, segs = prog.actions[i:j], prog.solved[i:j]
         q0 = q_prev if q_prev is not None else np.asarray(segs[0].q[0], float)
         Q, S, VL, parts, sig = [q0], [0.0], [0.0], [], []
+        p_start = tip_of(board, q0, fk)
+        d_prev = None
         for ln, sg in zip(lines, segs):
             base = S[-1]
             i0 = len(Q)
-            if VL:                              # a corner: the smaller of the two limits
-                VL[-1] = min(VL[-1], ln.speed) if len(Q) > 1 else VL[-1]
+            d = np.asarray(ln.to, float) - p_start
+            if len(Q) > 1:                      # a corner: the smaller of the two limits, and a
+                VL[-1] = min(VL[-1], ln.speed)  # real change of direction at most at v_canto
+                nd, np_ = np.linalg.norm(d), np.linalg.norm(d_prev)
+                # (not into a final approach: there the corner is taken at the final speed, set by
+                # `settle` below; a lower corner would make the speed rise again: not monotonic)
+                if nd > 1e-6 and np_ > 1e-6 and (d @ d_prev) / (nd * np_) < math.cos(math.radians(20)) \
+                        and not ln.contact:
+                    VL[-1] = min(VL[-1], vs['v_canto'])
+            if np.linalg.norm(d) > 1e-6:
+                d_prev = d
+            p_start = np.asarray(ln.to, float)
             for qq, ss in zip(sg.q, sg.s or np.linspace(0, 1, len(sg.q))):
                 Q.append(np.asarray(qq, float))
                 S.append(base + float(ss))
@@ -494,11 +517,16 @@ def apply_velocity_law(prog, board, fk=None):
         # the real arm follows the command ~0.1 s late and brakes more softly: the transit reaches
         # v_contacto `settle` before the top of each final approach, so that the arm is already
         # down to v_contacto when the descent starts (measured on the Lite 6)
+        # final approaches are commanded at fator_contacto * v_contacto: the real arm tracks with
+        # bumps of 1-2 mm/s, and the measured speed must stay <= v_contacto + 5 % (PR-04 target)
         for k, pt in enumerate(parts):
-            if pt['contacto'] and k > 0:
-                corner = S[pt['i0']]
-                near = (S >= corner - vs['settle']) & (S <= corner)
-                VL[near] = np.minimum(VL[near], pt['v_max'])
+            if pt['contacto']:
+                v_fin = pt['v_max'] * vs['fator_contacto']
+                VL[pt['i0'] + 1:pt['i1'] + 1] = np.minimum(VL[pt['i0'] + 1:pt['i1'] + 1], v_fin)
+                if k > 0:               # from the last point at least `settle` before the corner
+                    corner = S[pt['i0']]
+                    first = max(0, int(np.searchsorted(S, corner - vs['settle'], side='right')) - 1)
+                    VL[first:pt['i0'] + 1] = np.minimum(VL[first:pt['i0'] + 1], v_fin)
         v = speed_limits_profile(S, VL, vs['a_max'])
         dt = interval_times(S, v, Q, vs['qdot_max'])
         # monotonic decrease from the transit peak to the start of each final approach
@@ -515,7 +543,8 @@ def apply_velocity_law(prog, board, fk=None):
             pt['t0'], pt['t1'] = round(float(T[pt['i0']]), 4), round(float(T[pt['i1']]), 4)
         qd = joint_velocities(Q, T)
         label = ' | '.join(ln.label for ln in lines)
-        seg = Segment(label, list(Q[1:]), list(T[1:]), sig, list(S[1:]), list(qd[1:]), parts)
+        seg = Segment(label, list(Q[1:]), list(T[1:]), sig, list(S[1:]), list(qd[1:]), parts,
+                      list(v[1:]))
         steps = [prog.step_of[k] for k in range(i, j)]
         out.actions.append(Chain(label, parts))
         out.solved.append(seg)
@@ -731,6 +760,9 @@ class ExecutorRobo:
         # the gripper at home and would drop the mark there): devolver_marca() puts it back on its
         # place, or garra_esvaziada() after the operator took it out by hand.
         self.marca_na_garra = None
+        # known gripper state: True open, False closed (or closing), None unknown (start-up): the
+        # 'open at home' that starts every plan is skipped when the gripper is known to be open
+        self.garra_aberta = None
 
         def on_js(msg):
             pos = dict(zip(msg.name, msg.position))
@@ -1306,8 +1338,16 @@ class ExecutorRobo:
         for i, item in enumerate(prog.solved):
             k = prog.step_of[i]
             if isinstance(item, Grip):
+                if item.action == 'open' and k is None and getattr(self, 'garra_aberta', None) is True:
+                    robo['segmentos'].append({'acao': item.label, 'passo': k, 'garra': 'open',
+                                              'ok': True, 'saltado': 'already open'})
+                    continue                    # PR-06: no time spent opening an open gripper
                 t_g = self._rel()
+                if item.action == 'close':
+                    self.garra_aberta = False
                 ok, why = self._gripper(item.action)
+                if ok and item.action == 'open':
+                    self.garra_aberta = True
                 robo['segmentos'].append({'acao': item.label, 'passo': k, 'garra': item.action,
                                           'ok': ok, 'finger_joint1': self.finger})
                 if self._trace is not None:

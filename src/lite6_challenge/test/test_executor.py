@@ -53,8 +53,9 @@ def test_one_pick_and_place_has_the_right_sequence():
     assert h(carry.to, 'b2') == pytest.approx(b.h_voo)
     assert h(release.to, 'b2') == pytest.approx(b.height('h_release'))
     # slow near contact, fast in transit (FR-04)
-    assert grasp.speed == release.speed == lift.speed == b.cfg['speeds']['v_contacto']
+    assert grasp.speed == release.speed == b.cfg['speeds']['v_contacto']
     assert above_x1.speed == carry.speed == b.cfg['speeds']['v_pico']
+    assert lift.speed == up.speed == E.v_lift(b)          # lifts: not approaches, fast
 
 
 @pytest.mark.parametrize('name,b', boards())
@@ -445,6 +446,76 @@ def test_transit_reaches_v_contacto_before_the_corner():
         S = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(tips, axis=0), axis=1))]
         for k, p in enumerate(a.parts):
             if p['contacto'] and k > 0:
-                corner_t = p['t0']
-                before = (tm < corner_t) & (tm > corner_t - 0.3)
-                assert np.all(v[before] <= vs['v_contacto'] * 1.001)
+                corner = tips[np.searchsorted(seg.t, p['t0'] - 1e-9)]
+                dist = np.linalg.norm(0.5 * (tips[1:] + tips[:-1]) - corner, axis=1)
+                before = (tm < p['t0']) & (dist <= vs['settle'])
+                assert before.any() and np.all(v[before] <= vs['v_contacto'] * 1.001)
+
+
+def test_fast_lifts_and_slow_corners():
+    """The lifts accelerate (they are not approaches) but every change of direction is taken at
+    v_canto at most, so the path keeps its shape (PR-03)."""
+    from lite6_challenge.trajectory import tip_speed_profile
+    b = boards()[0][1]
+    vs = E.velocity_settings(b)
+    prog = E.plan_program(b, [('x1', 'b2', 't')], E.home_q(b), E.ik_lw2, E.fk_lw1)
+    law = E.apply_velocity_law(prog, b)
+    lifts = 0
+    for a, seg in zip(law.actions, law.solved):
+        if not isinstance(a, E.Chain):
+            continue
+        tips = np.array([E.tip_of(b, q, E.fk_lw1) for q in seg.q])
+        tm, v = tip_speed_profile(tips, seg.t)
+        for k, p in enumerate(a.parts):
+            if 'lift from' in p['acao'] or 'up from' in p['acao']:
+                inside = (tm > p['t0']) & (tm < p['t1'])
+                assert v[inside].max() > 2.5 * vs['v_contacto']           # faster than before
+                lifts += 1
+            if k > 0:                          # the corner: planned speed at that point
+                assert seg.v[p['i0'] - 1] <= vs['v_canto'] + 1e-9, (p['acao'], seg.v[p['i0'] - 1])
+    assert lifts == 2
+
+
+def test_open_at_home_is_skipped_when_the_gripper_is_known_open():
+    from types import SimpleNamespace as P
+    b = boards()[0][1]
+    ex = _fake_executor(b)
+    ex.garra_aberta = None
+    r1 = ex.executar([P(tipo='colocar', marca='X', origem='x1', destino='a1')])
+    r2 = ex.executar([P(tipo='colocar', marca='O', origem='o1', destino='b2')])
+    first = lambda r: r.robo['segmentos'][0]
+    assert r1.ok and r2.ok
+    assert first(r1)['acao'] == 'open at home' and 'saltado' not in first(r1)   # unknown: opens
+    assert first(r2).get('saltado') == 'already open'                           # open after release
+    ex.garra_aberta = False                     # e.g. closed, then the mark taken out by hand
+    r3 = ex.executar([P(tipo='colocar', marca='O', origem='o2', destino='c1')])
+    assert 'saltado' not in first(r3)
+
+
+@pytest.mark.parametrize('v_contacto', [0.02, 0.04])
+def test_law_holds_for_a_faster_contact_speed(v_contacto):
+    """v_contacto is a parameter: with 40 mm/s the corner on top of the descent is taken at the
+    final speed (not at the lower v_canto), so the speed never rises again after the peak."""
+    from lite6_challenge.trajectory import tip_speed_profile
+    b = Board.load(CFG)
+    b.cfg['speeds'].update(v_contacto=v_contacto, v_canto=0.02)
+    vs = E.velocity_settings(b)
+    prog = E.plan_program(b, [('x1', 'b2', 't')], E.home_q(b), E.ik_lw2, E.fk_lw1)
+    law = E.apply_velocity_law(prog, b)
+    for a, seg in zip(law.actions, law.solved):
+        if not isinstance(a, E.Chain):
+            continue
+        tips = np.array([E.tip_of(b, q, E.fk_lw1) for q in seg.q])
+        tm, v = tip_speed_profile(tips, seg.t)
+        for k, p in enumerate(a.parts):
+            if p['contacto'] and k > 0:
+                prev = a.parts[k - 1]
+                span = (tm > prev['t0']) & (tm < p['t1'])
+                vv = v[span]
+                peak = int(np.argmax(vv))
+                tail = vv[peak:]
+                tail = tail[:np.argmax(tm[span][peak:] > p['t1'] - 0.3)] if np.any(tm[span][peak:] > p['t1'] - 0.3) else tail
+                assert np.all(np.diff(tail) <= 1e-9)                       # monotonic to contact
+                fin = v[(tm > p['t0']) & (tm < p['t1'])]
+                assert fin.max() <= v_contacto * vs['fator_contacto'] * 1.001
+                assert fin.max() >= v_contacto * vs['fator_contacto'] * 0.99   # and it uses it

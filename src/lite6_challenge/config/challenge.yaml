@@ -56,12 +56,19 @@ heights:                      # altura da PONTA DOS DEDOS acima da mesa
   #   h_voo = h_grasp + height + fly_clearance = 0.011 + 0.025 + 0.015 = 51 mm
 
 speeds:                       # lei de velocidade (FR-04, trajectory.py), ponta dos dedos
-  v_pico: 0.100               # m/s, pico em transito
-  v_contacto: 0.020           # m/s, maximo em toda a aproximacao final (descida ate ao contacto)
-  a_max: 0.25                 # m/s^2, rampas de aceleracao/desaceleracao (trocos parabolicos)
-  qdot_max: 0.9               # rad/s, nenhuma junta mais depressa (perto da singularidade do punho)
+  v_pico: 0.145               # m/s, pico em transito
+  v_contacto: 0.050           # m/s, maximo em toda a aproximacao final (descida ate ao contacto)
+  a_max: 0.55                  # m/s^2, rampas de aceleracao/desaceleracao (trocos parabolicos)
+  qdot_max: 1             # rad/s, nenhuma junta mais depressa (perto da singularidade do punho)
   settle: 0.008               # m antes do topo de cada descida final ja a v_contacto (o braco real
                               # segue o comando ~0.1 s atrasado e travava ainda dentro da descida)
+  fator_contacto: 0.95        # as descidas finais sao comandadas a 0.95 * v_contacto: o braco real
+                              # oscila 1-2 mm/s e a velocidade MEDIDA tem de ficar <= v_contacto + 5 %
+  v_subida: 0.100             # m/s, subidas depois de agarrar/largar (nao sao aproximacoes: rapidas)
+  v_canto: 0.020              # m/s, maximo em cada mudanca de direcao (> 20 graus): mantem a forma
+                              # do caminho e a verticalidade (PR-03)
+  # PR-06 (ciclo < 12 s): v_pico ate 0.14 (limite do modo reduzido 0.15) e a_max 0.5 poupam ~1.7 s;
+  # afinar no robo real com analisar_velocidade
 
 home:                         # FR-01, T-06: configuracao FIXA das juntas (graus), igual em todas as jogadas
   q_deg: [0.0, -39.81, 8.65, 0.0, 48.45, 0.0]

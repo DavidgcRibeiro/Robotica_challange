@@ -24,6 +24,7 @@ setup(
             'pick_place = lite6_challenge.executor:main',
             'singular_test = lite6_challenge.singular_test:main',
             'operador = lite6_challenge.operador:main',
+            'analisar_velocidade = lite6_challenge.velocity_check:main',
         ],
     },
 )
