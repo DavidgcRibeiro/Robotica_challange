@@ -85,11 +85,11 @@ def test_flight_height_is_derived_and_clears_pr07():
 def test_register_then_check_with_a_rotated_board():
     nominal = B.Board.load(CFG)
     truth = B.Board(nominal.cfg, B.transform(B.rot_z(0.05), [0.25, 0.01, 0.002]))
-    ref = nominal.cfg['board']['reference_squares']
+    ref = ('a1', 'c1', 'a3')
     tips = [truth.point(s) for s in ref]
     res = nominal.register(ref, tips)
     assert max(res) < 1e-9 and nominal.registered
-    for s in nominal.cfg['board']['check_squares']:
+    for s in ('c3', 'b2', 'a2', 'c2'):
         assert nominal.check_error(s, truth.point(s)) < 1e-9
     # a tip 5 mm off the prediction fails the 4 mm acceptance of T-01
     off = truth.point('c3') + [0.005, 0, 0]
@@ -98,7 +98,7 @@ def test_register_then_check_with_a_rotated_board():
 
 def test_registration_file_round_trip(tmp_path):
     b = B.Board.load(CFG)
-    ref = b.cfg['board']['reference_squares']
+    ref = ('a1', 'c1', 'a3')
     tips = [b.point(s) for s in ref]
     res = b.register(ref, tips)
     out = tmp_path / 'reg.yaml'
@@ -160,7 +160,7 @@ def test_axes_and_svd_meet_t01_with_realistic_noise():
     95th percentile 2.4 mm vs 1.8 mm). Run with -s to see the numbers."""
     truth = _truth()
     cfg = truth.cfg
-    ref, chk = ('a1', 'c1', 'a3'), cfg['board']['check_squares']
+    ref, chk = ('a1', 'c1', 'a3'), ('c3', 'b2', 'a2', 'c2')
     rng = np.random.default_rng(7)
     err = {'axes': [], 'svd': []}
     for _ in range(500):
@@ -196,3 +196,101 @@ def test_goto_square_board_pose_from_the_gazebo_world():
     T = board_in_base_from_world(-0.21, -0.75, 1.015, -1.55)
     assert T[:3, 3] == pytest.approx([0.25, -0.01, -0.006], abs=1e-6)
     assert np.arctan2(T[1, 0], T[0, 0]) == pytest.approx(-1.55 + np.pi / 2)
+
+# ---------------------------------------------------------------- grid points (official board)
+def test_grid_points_are_on_the_lines():
+    s = 0.060
+    assert B.grid_point('ab12', s) == pytest.approx([-0.03, 0.03])     # between a/b and 1/2
+    assert B.grid_point('bc23', s) == pytest.approx([0.03, -0.03])
+    assert B.grid_point('ab1', s) == pytest.approx([-0.09, 0.03])      # end of the a/b line, rank-1 side
+    assert B.grid_point('bc3', s) == pytest.approx([0.09, -0.03])
+    assert B.grid_point('12a', s) == pytest.approx([-0.03, 0.09])      # end of the 1/2 line, a side
+    assert B.grid_point('23c', s) == pytest.approx([0.03, -0.09])
+    for bad in ('a1', 'x1', 'ab', 'ab13', 'ac12', '12b', 'ab2'):
+        assert B.grid_point(bad, s) is None
+    # a crossing lies half-way between the centres of the four cells around it
+    c = np.mean([B.square_center(*B.parse_square(q), s) for q in ('a1', 'b1', 'a2', 'b2')], axis=0)
+    assert B.grid_point('ab12', s) == pytest.approx(c[:2])
+
+
+def test_grid_points_are_touched_on_top_of_the_line():
+    b = B.Board.load(CFG)
+    b.square_size, b.line_height = 0.060, 0.004
+    assert b.reference_tab('ab12') == pytest.approx([-0.03, 0.03, 0.004])
+    assert b.reference_tab('b2') == pytest.approx([0.0, 0.0, 0.0])         # cells: on the table
+    assert b.center_tab('ab12', 0.05) == pytest.approx([-0.03, 0.03, 0.05])  # goto above it
+
+
+def test_t01_with_line_ends_and_crossings():
+    """The official procedure: three line ends touched, fit, the four crossings checked."""
+    cfg = B.Board.load(CFG).cfg
+
+    def mk(T=None):
+        b = B.Board(cfg, T)
+        b.square_size, b.line_height = 0.060, 0.004
+        return b
+    truth = mk(B.transform(B.rot_z(0.05), [0.25, 0.01, 0.002]))
+    ref, chk = cfg['board']['reference_points'], cfg['board']['check_points']
+    assert all(r in B.LINE_ENDS for r in ref) and sorted(chk) == sorted(B.CROSSINGS)
+    for m in ('axes', 'svd'):
+        b = mk()
+        res = b.register(ref, [truth.reference_point(r) for r in ref], method=m)
+        assert max(res) < 1e-9
+        assert max(b.check_error(c, truth.reference_point(c)) for c in chk) < 1e-9
+    # realistic noise: 0.5 mm per coordinate, 1 mm more along the line at the line ends
+    rng = np.random.default_rng(5)
+    worst = {'axes': [], 'svd': []}
+    for _ in range(400):
+        tips = []
+        for r in ref:
+            along = np.array([1.0, 0, 0]) if r[:2] in ('ab', 'bc') else np.array([0, 1.0, 0])
+            tips.append(truth.reference_point(r) + rng.normal(0, 5e-4, 3)
+                        + truth.T_base_tab[:3, :3] @ along * rng.normal(0, 1e-3))
+        for m in worst:
+            bb = mk()
+            bb.register(ref, tips, method=m)
+            worst[m].append(max(bb.check_error(c, truth.reference_point(c)) for c in chk))
+    p95 = {m: np.percentile(v, 95) for m, v in worst.items()}
+    print('T-01, 95th percentile of the worst crossing (mm):', {m: round(v * 1000, 2) for m, v in p95.items()})
+    tol = cfg['board']['check_tolerance']
+    assert p95['axes'] < 0.75 * tol and p95['svd'] < 0.5 * tol
+    # a touch 4 mm high (on the line, predicted on the table) would already fail: the line height counts
+    flat = mk(truth.T_base_tab)
+    flat.line_height = 0.0
+    assert flat.check_error('ab12', truth.reference_point('ab12')) == pytest.approx(0.004)
+
+
+def test_t01_report_and_settings():
+    from lite6_challenge.register_board import registration_settings, t01_report
+    b = B.Board.load(CFG)
+    ref, method, chk, tol = registration_settings(b)
+    assert method == 'axes' and len(ref) == 3 and len(chk) == 4 and tol == pytest.approx(0.004)
+    checks = {'ab12': (0.0012, np.array([0.001, -0.0005, 0.0004])),
+              'bc23': (0.0051, np.array([0.005, 0.0, 0.001]))}
+    rep, lines = t01_report(b, ref, method, np.array([0.0003, 0.0002, 0.0004]), checks, tol)
+    assert rep['verificacao'][0]['ok'] and not rep['verificacao'][1]['ok'] and not rep['aprovado']
+    assert rep['residuos_mm'] == [0.3, 0.2, 0.4] and 'FAIL' in lines[2] and 'NOT passed' in lines[-1]
+    # the older config keys still work (cells, axes method)
+    b.cfg['board'] = {k: v for k, v in b.cfg['board'].items()
+                      if k not in ('reference_points', 'check_points', 'registration_method')}
+    b.cfg['board'].update(reference_squares=['a1', 'c1', 'a3'], check_squares=['c3'])
+    assert registration_settings(b)[:3] == (['a1', 'c1', 'a3'], 'axes', ['c3'])
+
+
+def test_frame_from_axes_orthonormal_and_checks_its_input():
+    b = B.Board.load(CFG)
+    b.square_size, b.line_height = 0.060, 0.004
+    truth = B.Board(b.cfg, B.transform(B.rot_z(-0.3), [0.2, -0.02, 0.01]))
+    truth.square_size, truth.line_height = 0.060, 0.004
+    C = [b.reference_tab(n) for n in ('12a', '12c', 'ab3')]         # first two along board y
+    T, res = B.frame_from_axes(C, [truth.reference_point(n) for n in ('12a', '12c', 'ab3')])
+    assert T == pytest.approx(truth.T_base_tab, abs=1e-9)
+    rng = np.random.default_rng(9)
+    P = np.array([truth.reference_point(n) for n in ('ab1', 'ab3', '12c')]) + rng.normal(0, 1e-3, (3, 3))
+    T, _ = B.frame_from_axes([b.reference_tab(n) for n in ('ab1', 'ab3', '12c')], P)
+    R = T[:3, :3]
+    assert R.T @ R == pytest.approx(np.eye(3), abs=1e-12) and np.linalg.det(R) == pytest.approx(1.0)
+    with pytest.raises(ValueError, match='parallel'):
+        B.frame_from_axes([b.reference_tab(n) for n in ('ab1', 'bc3', '12c')], P)   # not on one line
+    with pytest.raises(ValueError, match='line of the first two'):
+        B.frame_from_axes([b.reference_tab(n) for n in ('ab1', 'ab3', 'ab12')], P)

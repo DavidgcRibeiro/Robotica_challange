@@ -17,6 +17,12 @@ At the prompt:
     a1            tip to the centre of a1, on the surface (h = 0): ready for `touch a1`
     a1 50         tip 50 mm above the centre of a1
     x3            the same for a supply place (x1..x5, o1..o4)
+    ab12          tip on a crossing or a line end of the grid (ab12 bc12 ab23 bc23, ab1 ab3 bc1 bc3
+                  12a 12c 23a 23c: see register_board), ON TOP of the line (line_height) when no
+                  height is given
+    erro          T-01 in the session: after nudging the tip exactly onto the point, the error
+                  between where it is (forward kinematics) and where the registration predicts
+                  the point; appended to ~/shared/logs/t01_sessao.jsonl
     n 2 -1 0      nudge the tip by (2, -1, 0) mm from where it is now, in the BOARD frame
                   (x away from the robot, y to its left, z up); at most 10 mm per nudge
     up            tip back to h_wait above the last target
@@ -41,7 +47,7 @@ import sys
 
 import numpy as np
 
-from lite6_challenge.board import Board, rot_z, transform
+from lite6_challenge.board import Board, grid_point, rot_z, transform
 
 # Gazebo world pose of link_base (lite6_tictactoe README): (-0.2, -0.5, 1.021), yaw -90 deg
 BASE_WORLD = (-0.2, -0.5, 1.021, -math.pi / 2)
@@ -237,6 +243,31 @@ def main(args=None):
                           f'y {off[1] * 1000:+.1f} mm from the centre of {last}')
                     report(last, last_h, off)
                 continue
+            if cmd[0] == 'erro':
+                if last is None:
+                    print('  no target yet: go to a point first')
+                    continue
+                from lite6_kinematics.forward_kinematics import forward_kinematics
+                from lite6_challenge.board import tip_position
+                tip = tip_position(forward_kinematics(node.q), board.tcp_offset)
+                pred = board.reference_point(last)
+                d_tab = board.T_base_tab[:3, :3].T @ (tip - pred)
+                err = float(np.linalg.norm(tip - pred))
+                tol = float(board.cfg['board']['check_tolerance'])
+                print(f'  T-01 {last}: error {err * 1000:.2f} mm (board x {d_tab[0] * 1000:+.1f}, '
+                      f'y {d_tab[1] * 1000:+.1f}, z {d_tab[2] * 1000:+.1f})  ->  {"OK" if err < tol else "FAIL"} '
+                      f'(< {tol * 1000:.0f} mm)')
+                import json
+                from datetime import datetime
+                logs = os.path.expanduser('~/shared/logs')
+                os.makedirs(logs, exist_ok=True)
+                with open(os.path.join(logs, 't01_sessao.jsonl'), 'a') as f:
+                    f.write(json.dumps({'data': datetime.now().isoformat(timespec='seconds'), 'ponto': last,
+                                        'erro_mm': round(err * 1000, 2),
+                                        'erro_xyz_tab_mm': [round(v * 1000, 2) for v in d_tab],
+                                        'empurroes_mm': [round(v * 1000, 1) for v in off],
+                                        'registo': a.registration, 'ok': err < tol}) + '\n')
+                continue
             if cmd[0] == 'up':
                 if last is None:
                     print('  no target yet')
@@ -247,7 +278,8 @@ def main(args=None):
             else:
                 name = cmd[0].lower()
                 try:
-                    h = float(cmd[1]) / 1000.0 if len(cmd) > 1 else 0.0
+                    on_line = grid_point(name, board.square_size) is not None
+                    h = float(cmd[1]) / 1000.0 if len(cmd) > 1 else (board.line_height if on_line else 0.0)
                     board.center_tab(name)
                 except (ValueError, IndexError) as e:
                     print(f'  {e}' if str(e) else '  usage: a1 [height_mm]')

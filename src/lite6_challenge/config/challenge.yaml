@@ -13,10 +13,21 @@ board:
   nominal_T_base_tab:
     xyz: [0.24, 0.0, -0.006]
     yaw: 0.0
-  # ORDER MATTERS for the axes method: (origin, same rank, same file).
-  reference_squares: [a1, c1, a3]
-  check_squares: [c3, b2, a2, c2]
-  check_tolerance: 0.004
+  # Registo (FR-02, T-01). O tabuleiro oficial so tem as 4 linhas interiores (sem moldura):
+  # os pontos que se tocam sao as pontas das linhas e os cruzamentos, no TOPO da linha.
+  #   pontas:      ab1 ab3 bc1 bc3 (linha entre colunas a/b ou b/c, na ponta do lado da fila 1 ou 3)
+  #                12a 12c 23a 23c (linha entre filas 1/2 ou 2/3, na ponta do lado da coluna a ou c)
+  #   cruzamentos: ab12 bc12 ab23 bc23 (reservados para a verificacao do T-01)
+  # Metodo dos tres pontos (eixos, board.frame_from_axes): ab1 -> ab3 (as duas pontas da linha a/b,
+  # 180 mm) da o eixo x; de 12c usa-se so a parte perpendicular a x, que da o eixo y; z = x X y.
+  # Simulado com 0.5 mm de ruido nos toques e 1 mm ao longo da linha nas pontas, o pior dos 4
+  # cruzamentos fica abaixo de 2.4 mm em 95 % das vezes (minimos quadrados, `fit svd`: 1.5 mm).
+  reference_points: [ab1, ab3, 12c]   # ORDEM: os dois primeiros na mesma linha
+  registration_method: axes     # 'axes' = tres pontos; 'svd' = minimos quadrados (3 ou mais pontos)
+  check_points: [ab12, bc12, ab23, bc23]
+  check_tolerance: 0.004        # T-01: erro < 4 mm em todos
+  line_height: 0.0              # topo das linhas acima da mesa: 0.0 no tabuleiro de papel do
+                                # laboratorio; no oficial ate 4 mm (medir com a craveira!)
 
 supply:                       # pecas de reserva, no referencial do tabuleiro, sobre a mesa
   offset_y: 0.140             # X a +140 mm (esquerda do robo), O a -140 mm (direita)

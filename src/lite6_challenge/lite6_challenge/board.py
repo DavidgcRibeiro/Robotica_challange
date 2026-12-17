@@ -15,6 +15,19 @@ Squares (cells)
     Tic-tac-toe, 3 x 3 cells of 60 mm. (i, j) = (file, rank) counted from 0; 'a1' = (0, 0),
     'c3' = (2, 2), 'b2' the centre. Centre: x = (j - 1) s, y = (1 - i) s, in the board frame.
 
+Grid points (T-01, FR-02)
+-------------------------
+    The official board has no frame: only the four inner lines, 6 mm wide and up to 4 mm high,
+    centred on the borders between cells and 3 s = 180 mm long. The points that can actually be
+    touched are on those lines, on their top (board.line_height above the table):
+      crossings   'ab12', 'bc12', 'ab23', 'bc23'   the line between files a/b (or b/c) crossing
+                  the line between ranks 1/2 (or 2/3): x = -/+ s/2, y = +/- s/2. T-01 checks the
+                  registration on these four, which are NOT used in the fit.
+      line ends   'ab1', 'ab3', 'bc1', 'bc3'   the line between files a/b (b/c), at its end on the
+                  rank-1 (rank-3) side: x = -/+ 3s/2;   '12a', '12c', '23a', '23c'   the line
+                  between ranks 1/2 (2/3), at its end on the a-file (c-file) side: y = +/- 3s/2.
+                  The reference points of the registration.
+
 Supply
 ------
     The marks start beside the board, on the table: x1..x5 in a row 140 mm to the robot's left
@@ -45,6 +58,25 @@ def parse_square(name):
     if len(name) != 2 or name[0] not in FILES or name[1] not in RANKS:
         raise ValueError(f'square {name!r} is not a1..c3')
     return FILES.index(name[0]), int(name[1]) - 1
+
+
+CROSSINGS = ('ab12', 'bc12', 'ab23', 'bc23')
+LINE_ENDS = ('ab1', 'ab3', 'bc1', 'bc3', '12a', '12c', '23a', '23c')
+
+
+def grid_point(name, square_size=0.060):
+    """A crossing or a line end of the grid (see the module docstring): [x, y] in the board
+    frame, or None when the name is not one."""
+    n, s = name.strip().lower(), square_size
+    file_line = {'ab': s / 2, 'bc': -s / 2}           # y of the line between two files
+    rank_line = {'12': -s / 2, '23': s / 2}           # x of the line between two ranks
+    if len(n) == 4 and n[:2] in file_line and n[2:] in rank_line:
+        return np.array([rank_line[n[2:]], file_line[n[:2]]])
+    if len(n) == 3 and n[:2] in file_line and n[2] in '13':
+        return np.array([(-1.5 if n[2] == '1' else 1.5) * s, file_line[n[:2]]])
+    if len(n) == 3 and n[:2] in rank_line and n[2] in 'ac':
+        return np.array([rank_line[n[:2]], (1.5 if n[2] == 'a' else -1.5) * s])
+    return None
 
 
 def square_name(i, j):
@@ -154,6 +186,53 @@ def frame_from_three_points(squares, tips_base, square_size=0.060, squares_n=3):
     return T, res
 
 
+def frame_from_axes(points_tab, tips_base):
+    """Board frame from three touched points by building the axes, for any three points of which
+    the first two lie on a line parallel to a board axis (e.g. the two ends of one grid line:
+    'ab1', 'ab3').
+
+        points_tab  the three points in the board frame (c0, c1, c2)
+        tips_base   the three measured tip positions in the base frame (P0, P1, P2)
+
+    The first axis comes straight from P1 - P0 (the direction c1 - c0 in the board frame). From
+    the third point only the part of P2 - P0 perpendicular to that axis is used (Gram-Schmidt): it
+    gives the second axis, in the plane of the board. The third axis is the cross product, so the
+    three are exactly orthonormal. The origin is P0 minus c0 rotated into the base. Returns
+    (T, residuals) like fit_rigid: the residual of P2 is its offset along the first axis, which
+    this construction does not use."""
+    C = np.asarray(points_tab, dtype=float).reshape(3, 3)
+    P = np.asarray(tips_base, dtype=float).reshape(3, 3)
+    e = C[1] - C[0]
+    k = int(np.argmax(np.abs(e[:2])))                   # 0: along board x, 1: along board y
+    if np.linalg.norm(e) < 1e-6 or abs(e[1 - k]) > 1e-9 or abs(e[2]) > 1e-9:
+        raise ValueError('the first two points must lie on a line parallel to a board axis '
+                         "(e.g. both ends of one grid line: ab1, ab3)")
+    w = C[2] - C[0]
+    w_perp = w.copy()
+    w_perp[k] = 0.0                                     # its part along the other board axis
+    if abs(w_perp[1 - k]) < 1e-6:
+        raise ValueError('the third point is on the line of the first two: pick one off it')
+    u, v = P[1] - P[0], P[2] - P[0]
+    if np.linalg.norm(u) < 1e-3:
+        raise ValueError('the first two touches are the same point')
+    A = np.sign(e[k]) * u / np.linalg.norm(u)           # board axis k, in the base frame
+    v_perp = v - (v @ A) * A
+    if np.linalg.norm(v_perp) < 1e-3:
+        raise ValueError('the three touches are (almost) collinear')
+    Bv = np.sign(w_perp[1 - k]) * v_perp / np.linalg.norm(v_perp)   # the other board axis
+    X, Y = (A, Bv) if k == 0 else (Bv, A)
+    Z = np.cross(X, Y)
+    Z /= np.linalg.norm(Z)
+    if k == 0:
+        Y = np.cross(Z, X)
+    else:
+        X = np.cross(Y, Z)
+    R = np.column_stack([X, Y, Z])
+    T = transform(R, P[0] - R @ C[0])
+    res = np.linalg.norm((C @ R.T + T[:3, 3]) - P, axis=1)
+    return T, res
+
+
 def tip_position(T_base_flange, tcp_offset):
     """Tip of the closed fingers in the base frame, from ^0_6 T (the forward kinematics)."""
     return T_base_flange[:3, 3] + T_base_flange[:3, :3] @ np.array([0.0, 0.0, tcp_offset])
@@ -175,6 +254,8 @@ class Board:
         sup = cfg.get('supply', {})
         self.supply = supply_places(float(sup.get('offset_y', 0.140)), float(sup.get('spacing', 0.045)),
                                     int(sup.get('n_x', 5)), int(sup.get('n_o', 4)))
+        # top of the grid lines above the table (the crossings and line ends are touched there)
+        self.line_height = float(b.get('line_height', cfg.get('piece', {}).get('board_line_height', 0.0)))
         self.registered = registered
         self.method = None
         if T_base_tab is None:
@@ -209,13 +290,30 @@ class Board:
         """Centre of a cell ('a1'..'c3') or of a supply place ('x1'..'x5', 'o1'..'o4'), h above
         the table, in the board frame."""
         name = square.strip().lower()
+        g = grid_point(name, self.square_size)
         if name in self.supply:
             p = self.supply[name].copy()
+        elif g is not None:
+            p = np.array([g[0], g[1], 0.0])
         else:
             i, j = parse_square(name)
             p = square_center(i, j, self.square_size, self.squares)
         p[2] = h
         return p
+
+    def reference_tab(self, name):
+        """Where the tip is when it touches `name`, in the board frame: the centre of a cell or a
+        supply place on the table (z = 0), or a crossing / line end on top of the line
+        (z = line_height)."""
+        p = self.center_tab(name)
+        if grid_point(name, self.square_size) is not None:
+            p[2] = self.line_height
+        return p
+
+    def reference_point(self, name):
+        """reference_tab in the base frame (the prediction T-01 compares a touch with)."""
+        p = self.reference_tab(name)
+        return self.T_base_tab[:3, :3] @ p + self.T_base_tab[:3, 3]
 
     def point(self, square, h=0.0):
         """Position of a point h above the centre of the square, in the base frame."""
@@ -238,14 +336,21 @@ class Board:
         """Set ^base_tab T from the tool-tip positions measured on the given squares (centres,
         on the playing surface). Returns the residuals in metres.
 
-        method='axes': the frame is built from the axes of the board (exactly 3 squares, in the
-                       order origin, same rank, same file: see frame_from_three_points).
-        method='svd' : least squares over 3 or more squares, any squares (fit_rigid).
+        method='axes': the frame is built from the axes of the board, from exactly 3 points:
+                       cells in the order origin, same rank, same file (frame_from_three_points),
+                       or grid points whose first two are on one line (frame_from_axes).
+        method='svd' : least squares over 3 or more points, any of them: cells, crossings, line
+                       ends (fit_rigid, on reference_tab).
         """
         if method == 'axes':
-            T, res = frame_from_three_points(squares, tips_base, self.square_size, self.squares)
+            if len(squares) != 3:
+                raise ValueError('the axes method takes exactly 3 points')
+            if any(grid_point(s, self.square_size) is not None for s in squares):
+                T, res = frame_from_axes([self.reference_tab(s) for s in squares], tips_base)
+            else:
+                T, res = frame_from_three_points(squares, tips_base, self.square_size, self.squares)
         elif method == 'svd':
-            T, res = fit_rigid([self.center_tab(s) for s in squares], tips_base)
+            T, res = fit_rigid([self.reference_tab(s) for s in squares], tips_base)
         else:
             raise ValueError("method must be 'axes' or 'svd'")
         self.T_base_tab = T
@@ -255,14 +360,14 @@ class Board:
 
     def check_error(self, square, tip_base):
         """Distance in metres between the measured tip and the position the registration predicts
-        for the centre of the square (T-01: not a square used in the fit)."""
-        return float(np.linalg.norm(np.asarray(tip_base, dtype=float) - self.point(square)))
+        for the point (T-01: a crossing, not used in the fit)."""
+        return float(np.linalg.norm(np.asarray(tip_base, dtype=float) - self.reference_point(square)))
 
     def save_registration(self, path, squares, tips_base, residuals):
         data = {
             'T_base_tab': [[float(v) for v in row] for row in self.T_base_tab],
             'method': self.method,
-            'reference_squares': list(squares),
+            'reference_points': list(squares),
             'tips_base': [[float(v) for v in p] for p in tips_base],
             'residuals_m': [float(r) for r in residuals],
             'rms_m': float(np.sqrt(np.mean(np.square(residuals)))),
