@@ -63,6 +63,7 @@ Comandos:
   vazio x2,o1       declara lugares deixados vazios à mão (o robô não pega lá)
   repor x2          declara que um lugar voltou a ter marca
   pegar x3 b2       jogada do robô tirando a marca do lugar x3 (recusada se estiver vazio)
+  recuperar         depois de uma paragem ou falha a meio de uma jogada: diz onde ficou a marca
   ajuda             esta mensagem
   sair              termina a sessão"""
 
@@ -207,6 +208,66 @@ def mostrar_arrumacao(d: Desfecho, executor: Executor):
         print(f'RECUSADO pelo planeamento: {d.motivo}. Robô não se moveu.')
 
 
+# --------------------------------------------------------------------------- recuperar
+
+RECUPERAR = {
+    'reserva': 'a marca está no lugar da reserva de onde ia sair (o robô não chegou a levá-la)',
+    'destino': 'a marca ficou pousada na casa de destino (a jogada chegou a ser feita)',
+    'fora':    'a marca estava na garra ou caiu: tirei-a à mão e pus de lado (fora do jogo)',
+}
+AVISO_GARRA = ('Antes de continuar, a garra tem de estar VAZIA: se a marca ainda lá estiver, '
+               'tira-a à mão com o robô parado. Se não, o robô deixa-a cair em home quando '
+               'abrir a garra no início do próximo movimento.')
+
+
+def pode_recuperar(plano: list[Passo] | None) -> bool:
+    """Só uma jogada (um 'colocar') tem recuperação guiada; o resto corrige-se à mão."""
+    return bool(plano) and len(plano) == 1 and plano[0].tipo == 'colocar'
+
+
+def recuperar(tab: Tabuleiro, plano: list[Passo], reserva: Reserva, escolha: str,
+              log: SessionLog | None = None) -> Tabuleiro:
+    """Depois de uma paragem ou falha A MEIO de uma jogada do robô (estado incerto), o
+    operador diz onde ficou a marca e o tabuleiro e a reserva ficam outra vez certos.
+
+    tab é o tabuleiro de ANTES da jogada interrompida (não foi atualizado). ``reserva`` é
+    alterada no próprio objeto. Devolve o tabuleiro certo."""
+    if not pode_recuperar(plano):
+        raise ValueError('só uma jogada interrompida tem recuperação guiada: corrige à mão')
+    if escolha not in RECUPERAR:
+        raise ValueError(f"escolha inválida '{escolha}' ({', '.join(RECUPERAR)})")
+    passo = plano[0]
+    novo = tab
+    if escolha == 'reserva':
+        reserva.repor(passo.origem)
+    elif escolha == 'destino':
+        novo = tab.aplicar(Jogada(passo.marca, passo.destino))
+        reserva.retirar(passo.origem)
+    else:
+        reserva.retirar(passo.origem)
+    if log is not None:
+        log.registar('recuperar', escolha=escolha, descricao=RECUPERAR[escolha],
+                     passo=passo.para_dict(), estado=novo.para_dict(),
+                     reserva=reserva.para_dict())
+    return novo
+
+
+def perguntar_recuperacao(plano: list[Passo], entrada) -> str | None:
+    passo = plano[0]
+    print(f'Jogada interrompida: {passo}.')
+    print(AVISO_GARRA)
+    opcoes = list(RECUPERAR)
+    for i, k in enumerate(opcoes, 1):
+        print(f'  {i} - {RECUPERAR[k]}')
+    while True:
+        r = entrada('Onde ficou a marca? [1/2/3, ou "cancelar"] > ').strip().lower()
+        if r in ('1', '2', '3'):
+            return opcoes[int(r) - 1]
+        if r in ('cancelar', 'sair', ''):
+            return None
+        print('Escreve 1, 2 ou 3.')
+
+
 # --------------------------------------------------------------------------- entrada
 
 def ler_estado(caminho: str | Path) -> dict:
@@ -275,7 +336,7 @@ def mostrar_desfecho(d: Desfecho, executor: Executor, pessoa: str | None = None)
         print(f'RECUSADA: {d.motivo}. Robô não se moveu.')
     elif d.incerto:
         print(f'FALHA durante a execução: {d.motivo}.')
-        print('   O estado real do tabuleiro é INCERTO: confirma-o e usa "carregar F.json".')
+        print('   O estado real do tabuleiro é INCERTO.')
     else:
         print(f'RECUSADA pelo planeamento: {d.motivo}. Robô não se moveu.')
 
@@ -406,8 +467,12 @@ def interativo(tab: Tabuleiro, executor: Executor, log: SessionLog, entrada=None
 
     def depois(d: Desfecho):
         """Atualiza o estado depois de uma jogada; devolve o tabuleiro novo."""
-        nonlocal incerto
+        nonlocal incerto, interrompida
         mostrar_desfecho(d, executor, pessoa)
+        if d.incerto:
+            interrompida = d.plano if pode_recuperar(d.plano) else None
+            print('   Usa "recuperar" para dizer onde ficou a marca'
+                  if interrompida else '   Usa "carregar F.json" para dar o estado certo.')
         if d.aceite:
             print(d.tabuleiro.desenhar())
             if d.tabuleiro.terminado():
@@ -429,6 +494,7 @@ def interativo(tab: Tabuleiro, executor: Executor, log: SessionLog, entrada=None
     else:
         print('Escreve uma casa (por exemplo b2) ou "ajuda".')
     incerto = parado = False
+    interrompida = None                  # plano da jogada que ficou a meio (para "recuperar")
     t_pessoa = None                      # quando entrou a última jogada da pessoa (T-06)
     while True:
         linha = None
@@ -523,13 +589,25 @@ def interativo(tab: Tabuleiro, executor: Executor, log: SessionLog, entrada=None
                 print(f'não foi possível carregar: {e}')
                 continue
             incerto = parado = False
+            interrompida = None
             reserva = Reserva.para(tab)
             log.registar('estado', origem=arg, estado=tab.para_dict(),
                          reserva=reserva.para_dict())
             print(tab.desenhar())
             print(reserva.descricao())
+        elif cmd == 'recuperar':
+            if not incerto or not interrompida:
+                print('Não há nenhuma jogada interrompida para recuperar.')
+                continue
+            escolha = perguntar_recuperacao(interrompida, entrada)
+            if escolha is None:
+                continue
+            tab = recuperar(tab, interrompida, reserva, escolha, log)
+            incerto, interrompida, parado = False, None, False
+            print(tab.desenhar())
+            print(reserva.descricao())
         elif incerto:
-            print('Estado incerto depois de uma falha: usa "carregar F.json" primeiro.')
+            print('Estado incerto depois de uma falha: usa "recuperar" ou "carregar F.json" primeiro.')
         elif parado:
             print(PARADO)
         elif cmd == 'pegar':
