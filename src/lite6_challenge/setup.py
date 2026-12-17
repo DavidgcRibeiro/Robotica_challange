@@ -22,6 +22,8 @@ setup(
             'register_board = lite6_challenge.register_board:main',
             'goto_square = lite6_challenge.goto_square:main',
             'pick_place = lite6_challenge.executor:main',
+            'singular_test = lite6_challenge.singular_test:main',
+            'operador = lite6_challenge.operador:main',
         ],
     },
 )

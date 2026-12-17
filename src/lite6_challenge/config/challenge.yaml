@@ -4,7 +4,7 @@
 
 board:
   squares: 3
-  square_size: 0.056          # tabuleiro do laboratorio: 52 mm livres + linha de 4 mm (centro a centro)
+  square_size: 0.060          # tabuleiro do laboratorio: 52 mm livres + linha de 4 mm (centro a centro)
   # Board frame (same as lite6_tictactoe): origin at the centre of the grid, ON the table;
   # x from the robot outwards, y to the robot's left (a-file), z up.
   # Cell (file i, rank j), counted from 0: centre x = (j - 1)*s, y = (1 - i)*s.
@@ -58,3 +58,11 @@ gripper:                      # garra Lite (executor.py)
   closed: 0.0                 # fechado
   grasp_min: 0.0012           # fechado numa marca fica a 2-3 mm; abaixo disto fechou no vazio
   time: 1.0                   # s para abrir ou fechar
+
+safety:                       # FR-07, FR-08 (executor.py, conditioning.py)
+  sigma_abort: 0.02           # sigma_min do Jacobiano do LW3 abaixo do qual o movimento e abortado
+  singular_policy: direcional # 'estrito': aborta sempre abaixo de sigma_abort (regra do LW3)
+                              # 'direcional': aborta abaixo de sigma_abort SE o movimento pedir a
+                              #   direcao perdida (inclinar a ferramenta); a descida vertical nao pede
+  max_singular_projection: 0.2  # fracao do movimento na direcao perdida acima da qual se aborta
+  stop_robot_state: false     # true: a paragem tambem poe o controlador em estado 4 (so robo real)

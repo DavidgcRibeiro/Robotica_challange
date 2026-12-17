@@ -48,7 +48,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from lite6_challenge.board import Board, rot_x_pi, rot_z, transform
+from lite6_challenge.board import Board, all_squares, rot_x_pi, rot_z, transform
+from lite6_challenge.conditioning import SingularMotion, check_step, sigma_min
 
 JOINT_NAMES = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6']
 # goal not accepted (-100, ours) or INVALID_GOAL (-1, FollowJointTrajectory): refused before moving
@@ -153,10 +154,12 @@ def tip_of(board, q, fk):
 
 @dataclass
 class Segment:
-    """A solved Line: joint points and their times (s, from the start of the segment)."""
+    """A solved Line: joint points, their times (s, from the start of the segment) and the
+    sigma_min of the Jacobian at each point (FR-07 monitoring, logged)."""
     label: str
     q: list
     t: list
+    sigma: list = field(default_factory=list)
 
 
 class Unreachable(Exception):
@@ -164,9 +167,12 @@ class Unreachable(Exception):
         super().__init__(f'{label}: {why}')
         self.label = label
         self.index = None
+        self.singular = False
+        self.sigma = None
 
 
-def solve_line(board, p_from, yaw_from, line, q_start, ik, step=0.005, qdot_max=0.6):
+def solve_line(board, p_from, yaw_from, line, q_start, ik, step=0.005, qdot_max=0.6, policy=None,
+               fk=None):
     """IK of the points of a straight line, each nearest the previous solution.
 
     Points start 5 mm apart; where a joint would turn more than 0.1 rad between two points (near
@@ -177,7 +183,7 @@ def solve_line(board, p_from, yaw_from, line, q_start, ik, step=0.005, qdot_max=
     dist = float(np.linalg.norm(p_to - p_from))
     turn = abs(line.yaw - yaw_from)
     n = max(1, int(math.ceil(max(dist / step, turn / 0.05))))
-    qs, ts = [], []
+    qs, ts, sig = [], [], []
     state = {'q': np.asarray(q_start, float), 's': 0.0, 't': 0.0}
 
     def go(s1, depth):
@@ -195,6 +201,14 @@ def solve_line(board, p_from, yaw_from, line, q_start, ik, step=0.005, qdot_max=
         if np.max(dq[:3]) > 0.1 or np.max(dq) > 0.6:
             raise Unreachable(line.label, f'the arm would change configuration ({math.degrees(np.max(dq)):.0f}'
                                           ' deg in one step)')
+        if policy is not None:
+            try:
+                sig.append(check_step(state['q'], q, fk or fk_lw1, policy))
+            except SingularMotion as e:
+                err = Unreachable(line.label, f'near a singular configuration at '
+                                              f'{np.round(p * 1000, 1)} mm: {e}')
+                err.singular, err.sigma = True, e.sigma
+                raise err
         ds = (s1 - state['s']) * dist
         state['t'] += max(ds / line.speed, float(np.max(dq)) / qdot_max, 0.01)
         state['q'], state['s'] = q, s1
@@ -203,16 +217,16 @@ def solve_line(board, p_from, yaw_from, line, q_start, ik, step=0.005, qdot_max=
 
     for k in range(1, n + 1):
         go(k / n, 0)
-    return Segment(line.label, qs, ts)
+    return Segment(line.label, qs, ts, sig)
 
 
-def solve_actions(board, actions, q, p, yaw, ik):
+def solve_actions(board, actions, q, p, yaw, ik, policy=None):
     """Solve a list of actions from joint angles q, tip p, tool yaw; returns (solved, q, p, yaw)."""
     out = []
     for i, a in enumerate(actions):
         if isinstance(a, Line):
             try:
-                seg = solve_line(board, p, yaw, a, q, ik)
+                seg = solve_line(board, p, yaw, a, q, ik, policy=policy)
             except Unreachable as e:
                 e.index = i
                 raise
@@ -255,7 +269,7 @@ class Program:
     yaws: list = field(default_factory=list)         # tool yaw chosen for each step (deg)
 
 
-def plan_program(board, steps, q0, ik, fk, yaws_deg=YAWS_DEG):
+def plan_program(board, steps, q0, ik, fk, yaws_deg=YAWS_DEG, policy=None):
     """The whole plan solved before anything moves (FR-07), from joint angles q0 at home.
 
     steps: [(origin, destination, label)]. Opens the gripper first, then each pick-and-place with
@@ -281,7 +295,7 @@ def plan_program(board, steps, q0, ik, fk, yaws_deg=YAWS_DEG):
             for yp in yaws_deg:
                 pick = pick_actions(board, o, tag, math.radians(yp))
                 try:
-                    sol_p, qa, pa, ya = solve_actions(board, pick, q_start, p, yaw, ik)
+                    sol_p, qa, pa, ya = solve_actions(board, pick, q_start, p, yaw, ik, policy)
                 except Unreachable as e:
                     first_error = first_error or str(e)
                     continue
@@ -295,7 +309,8 @@ def plan_program(board, steps, q0, ik, fk, yaws_deg=YAWS_DEG):
                         if last:
                             place.append(Line(home_point(board), v_fast, 'back to home', 0.0))
                         try:
-                            sol_d, qb, pb, yb = solve_actions(board, place, qa_start, pa, ya, ik)
+                            sol_d, qb, pb, yb = solve_actions(board, place, qa_start, pa, ya, ik,
+                                                              policy)
                         except Unreachable as e:
                             first_error = first_error or str(e)
                             continue
@@ -323,7 +338,7 @@ def plan_program(board, steps, q0, ik, fk, yaws_deg=YAWS_DEG):
         prog.yaws.append(yy)
     if not steps:
         acts = [Line(home_point(board), v_fast, 'back to home', 0.0)]
-        sol, *_ = solve_actions(board, acts, q, p, yaw, ik)
+        sol, *_ = solve_actions(board, acts, q, p, yaw, ik, policy)
         prog.actions += acts
         prog.solved += sol
         prog.step_of.append(None)
@@ -369,21 +384,52 @@ def steps_from_plan(plano):
 
 
 # --------------------------------------------------------------------------- the ROS executor
+STOPPED = -200          # our code: the goal was cancelled by the operator stop (FR-08)
+SINGULAR = -201         # our code: aborted by the runtime conditioning monitor (FR-07)
+OPERATOR_TOPIC = '/lite6_galo/operador'      # std_msgs/String: 'parar' | 'reativar'
+
+
+def safety_policy(board):
+    """The `safety` section of the config, with defaults."""
+    s = dict(board.cfg.get('safety', {}))
+    s.setdefault('sigma_abort', 0.02)
+    s.setdefault('singular_policy', 'direcional')
+    s.setdefault('max_singular_projection', 0.2)
+    s.setdefault('stop_robot_state', False)
+    return s
+
+
 class ExecutorRobo:
     """The executor of lite6_galo on the Lite 6 (Gazebo with `lab sim`/`lab sim-lite`, or the real arm
-    with `lab real`)."""
+    with `lab real`).
+
+    Safety (FR-07, FR-08):
+      * every point of every planned line is checked for conditioning before anything moves
+        (conditioning.check_step, config `safety`), and the measured joints are monitored while
+        moving: a singular configuration ahead aborts the motion;
+      * parar() (from the GUI, Ctrl+C in the terminal, or `ros2 run lite6_challenge operador parar`)
+        cancels the motion in progress within one control period and latches: nothing moves until
+        reativar();
+      * after any fault once the arm has moved (controller error, failed grasp, singular abort),
+        the arm retreats to home: straight up to the flight height, then straight to home.
+    A node spins in a background thread, so stops and joint states are handled at any time.
+    """
 
     nome = 'robo'
 
     def __init__(self, registration=None, gripper='sim', config=None, board_world=None,
                  action='/lite6_traj_controller/follow_joint_trajectory', move_home_speed=0.35,
                  robot_ip=None):
+        import threading
+
         import rclpy
         from ament_index_python.packages import get_package_share_directory
         from control_msgs.action import FollowJointTrajectory
         from rclpy.action import ActionClient
+        from rclpy.executors import SingleThreadedExecutor
         from rclpy.node import Node
         from sensor_msgs.msg import JointState
+        from std_msgs.msg import String
 
         self._rclpy, self._FJT = rclpy, FollowJointTrajectory
         config = config or os.path.join(get_package_share_directory('lite6_challenge'), 'config',
@@ -397,27 +443,62 @@ class ExecutorRobo:
             if board_world:
                 from lite6_challenge.goto_square import board_in_base_from_world
                 self.board.T_base_tab = board_in_base_from_world(*board_world)
+        self.policy = safety_policy(self.board)
         self.registration, self.gripper_kind = registration, gripper
         self.move_home_speed = move_home_speed
         self.nome = f'robo ({gripper})'
+        self.sdk = None
 
-        if not rclpy.ok():
+        # operator stop (FR-08): an event any thread can set; latched until reativar()
+        self._stop = threading.Event()
+        self.parado = False
+        self._t_stop = None
+        self._lock = threading.Lock()
+
+        self._own_rclpy = not rclpy.ok()
+        if self._own_rclpy:
             rclpy.init()
         self.node = Node('lite6_galo_executor')
-        self.q, self.finger = None, None
+        self.q, self.finger, self.t_js = None, None, None
 
         def on_js(msg):
             pos = dict(zip(msg.name, msg.position))
             if all(n in pos for n in JOINT_NAMES):
-                self.q = np.array([pos[n] for n in JOINT_NAMES])
+                with self._lock:
+                    self.q = np.array([pos[n] for n in JOINT_NAMES])
+                    self.t_js = time.monotonic()
             if 'finger_joint1' in pos:
                 self.finger = pos['finger_joint1']
 
-        self.node.create_subscription(JointState, '/joint_states', on_js, 10)
+        def on_operator(msg):
+            cmd = msg.data.strip().lower()
+            if cmd == 'parar':
+                self.parar('topic')
+            elif cmd == 'reativar':
+                self.reativar()
+
+        self.node.create_subscription(JointState, '/joint_states', on_js, 50)
+        self.node.create_subscription(String, OPERATOR_TOPIC, on_operator, 10)
         self.arm = ActionClient(self.node, FollowJointTrajectory, action)
+        self._executor = SingleThreadedExecutor()
+        self._executor.add_node(self.node)
+        self._thread = threading.Thread(target=self._executor.spin, daemon=True)
+        self._thread.start()
+        import atexit
+        atexit.register(self.fechar)        # play/gui/pick_place all end cleanly
+
         self._wait(lambda: self.q is not None, 10.0, '/joint_states')
         if not self.arm.wait_for_server(timeout_sec=15.0):
             raise SystemExit(f'no trajectory controller on {action}: is `lab sim` / `lab real` running?')
+
+        self.set_state = None
+        if self.policy['stop_robot_state']:
+            from xarm_msgs.srv import SetInt16
+            self._SetInt16 = SetInt16
+            self.set_state = self.node.create_client(SetInt16, '/ufactory/set_state')
+            self.set_mode = self.node.create_client(SetInt16, '/ufactory/set_mode')
+            if not self.set_state.wait_for_service(timeout_sec=3.0):
+                self.set_state = None       # simulation: the cancel alone stops the arm
 
         if gripper == 'sim':
             self.grip_action = ActionClient(self.node, FollowJointTrajectory,
@@ -442,21 +523,36 @@ class ExecutorRobo:
 
     # -- plumbing -----------------------------------------------------------------------------
     def _spin(self, seconds):
-        end = time.monotonic() + seconds
-        while time.monotonic() < end:
-            self._rclpy.spin_once(self.node, timeout_sec=0.02)
+        time.sleep(seconds)             # the background thread spins
 
     def _wait(self, cond, timeout, what):
         end = time.monotonic() + timeout
         while not cond():
             if time.monotonic() > end:
                 raise SystemExit(f'timed out waiting for {what}')
-            self._rclpy.spin_once(self.node, timeout_sec=0.05)
+            time.sleep(0.02)
 
-    def _send(self, client, names, points, times, extra_s=10.0):
-        """One FollowJointTrajectory goal; returns the controller's error_code (0 = ok)."""
+    def _q_now(self):
+        with self._lock:
+            return None if self.q is None else self.q.copy()
+
+    @staticmethod
+    def _wait_future(fut, timeout):
+        end = time.monotonic() + timeout
+        while not fut.done() and time.monotonic() < end:
+            time.sleep(0.005)
+        return fut.done()
+
+    def _send(self, client, names, points, times, extra_s=10.0, monitor=None, info=None):
+        """One FollowJointTrajectory goal; returns the controller's error_code (0 = ok), STOPPED
+        when the operator stopped it, or SINGULAR when the conditioning monitor aborted it.
+
+        While it runs: the operator stop is checked every 10 ms (FR-08), and with `monitor`
+        (a function q -> None or a reason) the measured joints are checked too (FR-07)."""
         from builtin_interfaces.msg import Duration
         from trajectory_msgs.msg import JointTrajectoryPoint
+        if self._stop.is_set():
+            return STOPPED
         goal = self._FJT.Goal()
         goal.trajectory.joint_names = list(names)
         for q, t in zip(points, times):
@@ -466,21 +562,87 @@ class ExecutorRobo:
             pt.time_from_start = Duration(sec=sec, nanosec=int((t - sec) * 1e9))
             goal.trajectory.points.append(pt)
         fut = client.send_goal_async(goal)
-        self._rclpy.spin_until_future_complete(self.node, fut, timeout_sec=10.0)
+        if not self._wait_future(fut, 10.0):
+            return -100
         handle = fut.result()
         if handle is None or not handle.accepted:
             return -100
         res = handle.get_result_async()
-        self._rclpy.spin_until_future_complete(self.node, res, timeout_sec=times[-1] + extra_s)
-        if not res.done():
-            return -101
+        end = time.monotonic() + times[-1] + extra_s
+        last_check = 0.0
+        while not res.done():
+            if time.monotonic() > end:
+                handle.cancel_goal_async()
+                return -101
+            reason = None
+            if self._stop.is_set():
+                reason = 'stop'
+            elif monitor is not None and time.monotonic() - last_check > 0.02:
+                last_check = time.monotonic()
+                q = self._q_now()
+                why = monitor(q) if q is not None else None
+                if why:
+                    reason = why
+            if reason:
+                t_cancel = time.monotonic()
+                handle.cancel_goal_async()
+                still = self._wait_still(3.0)
+                if info is not None:
+                    info['cancelado_em'] = round(t_cancel - (self._t_stop or t_cancel), 3)
+                    info['parado_em_s'] = round(still - (self._t_stop or t_cancel), 3) if still else None
+                    if reason != 'stop':
+                        info['monitor'] = reason
+                return STOPPED if reason == 'stop' else SINGULAR
+            time.sleep(0.01)
         return int(res.result().result.error_code)
+
+    def _wait_still(self, timeout, tol=0.002):
+        """Time when the measured joints stopped changing (max step < tol rad over 50 ms)."""
+        end = time.monotonic() + timeout
+        prev = self._q_now()
+        while time.monotonic() < end:
+            time.sleep(0.05)
+            q = self._q_now()
+            if prev is not None and q is not None and np.max(np.abs(q - prev)) < tol:
+                return time.monotonic()
+            prev = q
+        return None
+
+    def _runtime_monitor(self, strict=False):
+        """FR-07 at run time: abort if the measured configuration is singular and the arm is moving
+        in a way the policy refuses. With strict, any sigma_min below sigma_abort aborts."""
+        pol = dict(self.policy)
+        if strict:
+            pol['singular_policy'] = 'estrito'
+        state = {'q': None, 'min': float('inf')}
+
+        def monitor(q):
+            # compare with the last configuration at least 0.1 deg away, so that the twist is a
+            # motion and not measurement noise
+            prev = state['q']
+            if prev is None:
+                state['q'] = q
+                return None
+            if np.max(np.abs(q - prev)) < 0.002:
+                return None
+            state['q'] = q
+            try:
+                s = check_step(prev, q, fk_lw1, pol)
+                state['min'] = min(state['min'], s)
+            except SingularMotion as e:
+                state['min'] = min(state['min'], e.sigma)
+                return f'conditioning monitor: {e}'
+            return None
+        monitor.state = state
+        return monitor
 
     def _gripper(self, action):
         """Open or close; returns (ok, message)."""
         g = self.board.cfg.get('gripper', {})
         if self.gripper_kind == 'none':
             return True, ''
+        if self._stop.is_set():
+            return False, 'stopped by the operator'
         if self.gripper_kind == 'sim':
             target = float(g.get('open', 0.0089)) if action == 'open' else float(g.get('closed', 0.0))
             code = self._send(self.grip_action, ['finger_joint1'], [target], [float(g.get('time', 1.0))])
@@ -500,70 +662,284 @@ class ExecutorRobo:
             self.sdk.stop_lite6_gripper()       # open: power off the gripper (closed stays powered)
         return True, ''
 
+    # -- operator stop (FR-08) -----------------------------------------------------------------
+    def parar(self, origem='operador'):
+        """Stop all motion now and stay stopped until reativar(). Safe from any thread."""
+        if not self._stop.is_set():
+            self._t_stop = time.monotonic()
+            self._stop.set()
+        self.parado = True
+        self.origem_paragem = origem
+        if self.set_state is not None:          # also stop the controller itself (state 4)
+            self.set_state.call_async(self._SetInt16.Request(data=4))
+
+    def reativar(self):
+        """Explicit re-enable after a stop. Does not move: the next command (or recuar_para_home)
+        does, starting with a retreat to home."""
+        if self.set_state is not None:
+            self.set_mode.call_async(self._SetInt16.Request(data=1))
+            time.sleep(0.2)
+            self.set_state.call_async(self._SetInt16.Request(data=0))
+            time.sleep(0.2)
+        self._stop.clear()
+        self.parado = False
+        self._t_stop = None
+
+    # -- retreat to home (FR-01, FR-07) ------------------------------------------------------------
+    def _retreat_program(self, q0):
+        """Lines from the arm's current pose to home: straight up to the flight height (only if
+        below it and the tool is vertical), then straight to home. None if it cannot be planned."""
+        b = self.board
+        F = fk_lw1(q0)
+        tip = F[:3, 3] + F[:3, :3] @ np.array([0.0, 0.0, b.tcp_offset])
+        vertical = F[:3, 2] @ np.array([0.0, 0.0, -1.0]) > math.cos(math.radians(5))
+        if not vertical:
+            return None
+        inv = np.linalg.inv(b.T_base_tab)
+        h_now = float((inv @ np.r_[tip, 1.0])[2])
+        R = F[:3, :3]
+        yaw_now = math.atan2(R[1, 0], R[0, 0]) - math.atan2(b.T_base_tab[1, 0], b.T_base_tab[0, 0]) \
+            - b.tool_yaw
+        yaw_now = math.atan2(math.sin(yaw_now), math.cos(yaw_now))
+        sp = b.cfg['speeds']
+        lines = []
+        if h_now < b.h_voo - 0.002:
+            up = tip + (b.T_base_tab[:3, :3] @ np.array([0.0, 0.0, b.h_voo - h_now]))
+            lines.append(Line(up, float(sp['v_contacto']), 'retreat: straight up', yaw_now))
+        lines.append(Line(home_point(b), float(sp['v_pico']), 'retreat: to home', 0.0))
+        try:
+            sol, *_ = solve_actions(b, lines, q0, tip, yaw_now, ik_lw2, self.policy)
+        except Unreachable:
+            return None
+        return sol
+
+    def recuar_para_home(self, robo=None):
+        """Back to home after a fault (FR-07) or after reativar(); returns (ok, seconds, message)."""
+        t0 = time.monotonic()
+        q0 = self._q_now()
+        if q0 is None:
+            return False, 0.0, 'no joint states'
+        if np.linalg.norm(tip_of(self.board, q0, fk_lw1) - home_point(self.board)) < 0.005:
+            return True, 0.0, 'already at home'
+        sol = self._retreat_program(q0)
+        if sol is None:                     # not vertical or not plannable: joint-space move up
+            q_home = ik_lw2(flange_target(self.board, home_point(self.board)), q0)
+            if q_home is None:
+                return False, 0.0, 'home has no IK solution'
+            span = float(np.max(np.abs(q_home - q0)))
+            segs = [Segment('retreat: joint move to home', [q_home], [max(3.0, span / self.move_home_speed)])]
+        else:
+            segs = sol
+        for seg in segs:
+            code = self._send(self.arm, JOINT_NAMES, seg.q, seg.t, monitor=self._runtime_monitor())
+            if robo is not None:
+                robo['segmentos'].append({'acao': seg.label, 'q_fim': [float(v) for v in seg.q[-1]],
+                                          'codigo': code})
+            if code != 0:
+                return False, time.monotonic() - t0, f'{seg.label}: code {code}'
+        return True, time.monotonic() - t0, 'at home'
+
     # -- the contract ---------------------------------------------------------------------------
     def executar(self, plano):
         Resultado = make_result
         t0 = time.monotonic()
-        robo = {'executor': self.nome, 'registo': self.registration, 'segmentos': []}
-        self._spin(0.2)
-        q0 = self.q.copy()
+        robo = {'executor': self.nome, 'registo': self.registration, 'segmentos': [],
+                'politica_singular': self.policy['singular_policy'],
+                'sigma_abort': self.policy['sigma_abort']}
+        if self._stop.is_set():
+            return Resultado(ok=False, moveu=False, motivo='stopped by the operator: re-enable first',
+                             robo=robo)
+        try:
+            return self._executar(plano, robo, t0)
+        except KeyboardInterrupt:           # Ctrl+C in the terminal is an operator stop
+            self.parar('Ctrl+C')
+            return Resultado(ok=False, moveu=True, motivo='stopped by the operator (Ctrl+C)', robo=robo)
 
-        # FR-07: everything is solved before anything moves. When the arm is not at home (e.g.
-        # after start-up) a first joint-space move takes it there, and the plan starts from home.
+    def _executar(self, plano, robo, t0):
+        Resultado = make_result
+        q0 = self._q_now()
+
+        # FR-07 / FR-05(b): everything is solved and checked before anything moves. When the arm is
+        # not at home (start-up, after a stop) the plan starts from home and the arm first
+        # retreats there.
         q_home = ik_lw2(flange_target(self.board, home_point(self.board)), q0)
         if q_home is None:
             return Resultado(ok=False, moveu=False, motivo='home has no IK solution', robo=robo)
         far = np.linalg.norm(tip_of(self.board, q0, fk_lw1) - home_point(self.board)) > 0.01
         try:
             prog = plan_program(self.board, steps_from_plan(plano), q_home if far else q0,
-                                ik_lw2, fk_lw1)
+                                ik_lw2, fk_lw1, policy=self.policy)
         except Unreachable as e:
-            return Resultado(ok=False, moveu=False, motivo=f'unreachable: {e}',
+            return Resultado(ok=False, moveu=False, motivo=f'refused before moving: {e}',
                              passo=getattr(e, 'step', None), robo=robo)
         robo['yaw_garra_graus'] = prog.yaws
-        solved = prog.solved
+        robo['sigma_min_planeado'] = round(min((min(s.sigma) for s in prog.solved
+                                                if isinstance(s, Segment) and s.sigma), default=1.0), 5)
 
         moved = False
         if far:
-            span = float(np.max(np.abs(q_home - q0)))
-            code = self._send(self.arm, JOINT_NAMES, [q_home], [max(3.0, span / self.move_home_speed)])
-            robo['segmentos'].append({'acao': 'to home', 'q_fim': [float(v) for v in q_home],
-                                      'codigo': code})
-            if code in REJECTED:        # refused before moving: nothing changed on the board
-                return Resultado(ok=False, moveu=False, motivo=f'the controller refused the move to home '
-                                 f'(code {code}): is the arm in error or the e-stop pressed?', robo=robo)
+            ok, dt, why = self.recuar_para_home(robo)
+            if not ok:
+                code = robo['segmentos'][-1]['codigo'] if robo['segmentos'] else None
+                if code in REJECTED:
+                    return Resultado(ok=False, moveu=False, motivo=f'the controller refused the move to '
+                                     f'home ({why}): is the arm in error or the e-stop pressed?', robo=robo)
+                return self._fault(robo, f'move to home failed ({why})', None)
             moved = True
-            if code != 0:
-                return Resultado(ok=False, moveu=True, motivo=f'move to home failed (code {code})',
-                                 robo=robo)
-        for i, item in enumerate(solved):
+
+        for i, item in enumerate(prog.solved):
             k = prog.step_of[i]
             if isinstance(item, Grip):
                 ok, why = self._gripper(item.action)
                 robo['segmentos'].append({'acao': item.label, 'passo': k, 'garra': item.action,
                                           'ok': ok, 'finger_joint1': self.finger})
                 if not ok:
-                    return Resultado(ok=False, moveu=moved, motivo=f'{item.label}: {why}', passo=k,
-                                     robo=robo)
+                    if self._stop.is_set():
+                        return Resultado(ok=False, moveu=moved, motivo='stopped by the operator',
+                                         passo=k, robo=robo)
+                    return self._fault(robo, f'{item.label}: {why}', k) if moved else \
+                        Resultado(ok=False, moveu=False, motivo=f'{item.label}: {why}', passo=k, robo=robo)
                 continue
-            code = self._send(self.arm, JOINT_NAMES, item.q, item.t)
+            mon = self._runtime_monitor()
+            info = {}
+            code = self._send(self.arm, JOINT_NAMES, item.q, item.t, monitor=mon, info=info)
+            entry = {'acao': item.label, 'passo': k, 'q_fim': [float(v) for v in item.q[-1]],
+                     'codigo': code, 'sigma_min_planeado': round(min(item.sigma), 5) if item.sigma else None,
+                     'sigma_min_medido': None if mon.state['min'] == float('inf') else round(mon.state['min'], 5)}
+            entry.update(info)
+            robo['segmentos'].append(entry)
+            if code == STOPPED:
+                robo['paragem'] = info
+                return Resultado(ok=False, moveu=True, motivo=f'stopped by the operator during '
+                                 f'"{item.label}" (stopped {info.get("parado_em_s")} s after the command); '
+                                 're-enable to retreat to home', passo=k, robo=robo)
             if code in REJECTED and not moved:
                 return Resultado(ok=False, moveu=False, motivo=f'{item.label}: the controller refused the '
                                  f'motion (code {code}): is the arm in error or the e-stop pressed?',
                                  passo=k, robo=robo)
             moved = True
-            robo['segmentos'].append({'acao': item.label, 'passo': k,
-                                      'q_fim': [float(v) for v in item.q[-1]], 'codigo': code})
+            if code == SINGULAR:
+                return self._fault(robo, f'{item.label}: aborted, {info.get("monitor")}', k)
             if code != 0:
-                return Resultado(ok=False, moveu=True, motivo=f'{item.label}: controller error {code}',
-                                 passo=k, robo=robo)
+                return self._fault(robo, f'{item.label}: controller error {code}', k)
         robo['tempo_s'] = round(time.monotonic() - t0, 1)
         return Resultado(ok=True, moveu=moved, robo=robo)
 
+    def _fault(self, robo, why, passo):
+        """FR-07: abort, retreat to home, report."""
+        if self._stop.is_set():
+            return make_result(ok=False, moveu=True, motivo=f'{why} (operator stop)', passo=passo, robo=robo)
+        ok, dt, msg = self.recuar_para_home(robo)
+        robo['recuo'] = {'ok': ok, 'tempo_s': round(dt, 2), 'mensagem': msg}
+        where = f'retreated to home in {dt:.1f} s' if ok else f'retreat to home FAILED ({msg})'
+        return make_result(ok=False, moveu=True, motivo=f'{why}; {where}', passo=passo, robo=robo)
+
+    # -- T-08(b): abort before a singular configuration ----------------------------------------
+    def celula_mais_singular(self, h_from=0.08, h_to=None):
+        """The cell whose vertical descent from h_from to h_to gets closest to the singularity
+        (lowest sigma_min), with that sigma_min: where the ring crosses this board."""
+        b = self.board
+        h_to = b.height('h_grasp') if h_to is None else h_to
+        q0 = self._q_now()
+        best = (None, float('inf'))
+        for cell in all_squares():
+            try:
+                qa = ik_lw2(flange_target(b, b.point(cell, h_from)), q0)
+                seg = solve_line(b, b.point(cell, h_from), 0.0,
+                                 Line(b.point(cell, h_to), 0.02, 'probe', 0.0), qa, ik_lw2)
+            except (Unreachable, TypeError):
+                continue
+            m = min(sigma_min(q) for q in seg.q)
+            if m < best[1]:
+                best = (cell, m)
+        return best
+
+    def teste_singularidade(self, cell='auto', h_from=0.08, h_to=None, margin_points=2):
+        """Command a vertical Cartesian descent over `cell` that crosses the wrist-singularity ring,
+        monitored with the STRICT rule (sigma_min < sigma_abort aborts): the motion is cut before
+        the first point below the threshold, executed up to there, reported, and the arm retreats
+        to home. Returns a dict for the log and the report."""
+        b, pol = self.board, dict(self.policy)
+        pol['singular_policy'] = 'estrito'
+        h_to = b.height('h_grasp') if h_to is None else h_to
+        if cell == 'auto':
+            cell, s_min = self.celula_mais_singular(h_from, h_to)
+            if cell is None:
+                return {'teste': 'T-08(b)', 'resultado': 'no cell could be probed'}
+        out = {'teste': 'T-08(b)', 'casa': cell, 'h_de': h_from, 'h_para': h_to,
+               'sigma_abort': pol['sigma_abort'], 'segmentos': []}
+        ok, dt, msg = self.recuar_para_home(out)
+        if not ok:
+            out['resultado'] = f'could not reach home first: {msg}'
+            return out
+        q0 = self._q_now()
+        sp = b.cfg['speeds']
+        above = Line(b.point(cell, h_from), float(sp['v_pico']), f'above {cell} at {h_from * 1000:.0f} mm', 0.0)
+        down = Line(b.point(cell, h_to), float(sp['v_contacto']), f'probe descent over {cell}', 0.0)
+        try:
+            seg_a = solve_line(b, tip_of(b, q0, fk_lw1), 0.0, above, q0, ik_lw2, policy=self.policy)
+            seg_d = solve_line(b, above.to, 0.0, down, seg_a.q[-1], ik_lw2)      # not checked: probed
+        except Unreachable as e:
+            out['resultado'] = f'probe could not be planned: {e}'
+            return out
+        sig = [sigma_min(q) for q in seg_d.q]
+        out['sigma_ao_longo'] = [round(v, 5) for v in sig]
+        bad = next((k for k, v in enumerate(sig) if v < pol['sigma_abort']), None)
+        code = self._send(self.arm, JOINT_NAMES, seg_a.q, seg_a.t, monitor=self._runtime_monitor())
+        out['segmentos'].append({'acao': above.label, 'codigo': code})
+        if code != 0:
+            out['resultado'] = f'{above.label}: code {code}'
+            return out
+        if bad is None:
+            out['resultado'] = (f'no abort: sigma_min along the descent stays >= {min(sig):.4f} '
+                                f'(threshold {pol["sigma_abort"]}); choose a cell nearer the ring')
+            return out
+        k = max(0, bad - margin_points)
+        mon = self._runtime_monitor(strict=True)
+        if k > 0:
+            t0 = seg_d.t[0]
+            code = self._send(self.arm, JOINT_NAMES, seg_d.q[:k], seg_d.t[:k], monitor=mon)
+            out['segmentos'].append({'acao': down.label + ' (cut before the singularity)', 'codigo': code})
+        q_stop = self._q_now()
+        h_stop = float((np.linalg.inv(b.T_base_tab) @ np.r_[tip_of(b, q_stop, fk_lw1), 1.0])[2])
+        out.update({
+            'abortado': True,
+            'sigma_no_ponto_de_paragem': round(sigma_min(q_stop), 5),
+            'sigma_previsto_seguinte': round(sig[bad], 5),
+            'altura_paragem_mm': round(h_stop * 1000, 1),
+            'q5_paragem_graus': round(math.degrees(q_stop[4]), 2),
+        })
+        ok, dt, msg = self.recuar_para_home(out)
+        out['recuo'] = {'ok': ok, 'tempo_s': round(dt, 2), 'mensagem': msg}
+        out['resultado'] = (f'aborted before the singular configuration: stopped at sigma_min '
+                            f'{out["sigma_no_ponto_de_paragem"]:.4f} (threshold {pol["sigma_abort"]}, next point '
+                            f'{out["sigma_previsto_seguinte"]:.4f}), {out["altura_paragem_mm"]} mm above the '
+                            f'board; ' + (f'retreated to home in {dt:.1f} s' if ok else f'retreat FAILED: {msg}'))
+        return out
+
     def fechar(self):
+        """Stop the spin thread and the node cleanly (an unjoined spin thread makes the C++ side
+        abort with 'terminate called without an active exception' at exit). Idempotent."""
+        if getattr(self, '_fechado', False):
+            return
+        self._fechado = True
         if getattr(self, 'sdk', None) is not None:
             self.sdk.disconnect()
-        self.node.destroy_node()
+        try:
+            self._executor.shutdown(timeout_sec=1.0)
+        except Exception:
+            pass
+        if getattr(self, '_thread', None) is not None:
+            self._thread.join(timeout=2.0)
+        try:
+            self.node.destroy_node()
+        except Exception:
+            pass
+        if getattr(self, '_own_rclpy', False):
+            try:
+                self._rclpy.try_shutdown()
+            except Exception:
+                pass
 
 
 # --------------------------------------------------------------------------- stand-alone test
