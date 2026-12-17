@@ -392,6 +392,39 @@ def plan_program(board, steps, q0, ik, fk, yaws_deg=YAWS_DEG, policy=None, q_hom
     return prog
 
 
+def plan_return(board, place, q0, ik, fk, yaws_deg=YAWS_DEG, policy=None, q_home='config',
+                label='return the mark'):
+    """Program that puts a mark HELD in the gripper back on `place` (its supply place, or any
+    cell): from q0 (at home), straight to above the place at h_voo, down slowly to h_release,
+    open, up, back to home, into the home configuration. Raises Unreachable when no tool yaw
+    works. The plan step of every action is 0."""
+    if isinstance(q_home, str):
+        q_home = home_q(board)
+    hyaw = home_yaw(board)
+    v_fast = float(board.cfg['speeds']['v_pico'])
+    p0 = tip_of(board, q0, fk)
+    first = None
+    for y in yaws_deg:
+        acts = place_actions(board, place, f'{label} to {place}', math.radians(y))
+        acts.append(Line(home_point(board), v_fast, 'back to home', hyaw))
+        try:
+            sol, q, _, _ = solve_actions(board, acts, np.asarray(q0, float), p0, hyaw, ik, policy)
+        except Unreachable as e:
+            first = first or str(e)
+            continue
+        prog = Program(actions=list(acts), solved=list(sol), step_of=[0] * len(acts), yaws=[(y, y)])
+        if q_home is not None:
+            seg = home_config_segment(q, q_home)
+            if seg is not None:
+                prog.actions.append(Turn(HOME_LABEL))
+                prog.solved.append(seg)
+                prog.step_of.append(None)
+        return prog
+    e = Unreachable(f'{label} to {place}', 'no tool yaw works; first problem: ' + str(first))
+    e.step = 0
+    raise e
+
+
 def home_config_segment(q_from, q_home, qdot=0.6, tol=1e-6):
     """A joint move from q_from (at the home point) to exactly the home configuration; None when
     already there. Usually a few hundredths of a degree; half a turn of joints 4 and 6 when the
@@ -593,6 +626,11 @@ class ExecutorRobo:
         self.node = Node('lite6_galo_executor')
         self.q, self.finger, self.t_js = None, None, None
         self._rec, self._trace = None, None     # joint log of the plan in progress (T-03, T-05)
+        # a mark held in the gripper (closed on it and not yet opened): set after a successful
+        # close, cleared after an open. While it is set, no new plan runs (its first action opens
+        # the gripper at home and would drop the mark there): devolver_marca() puts it back on its
+        # place, or garra_esvaziada() after the operator took it out by hand.
+        self.marca_na_garra = None
 
         def on_js(msg):
             pos = dict(zip(msg.name, msg.position))
@@ -999,6 +1037,11 @@ class ExecutorRobo:
         if self._stop.is_set():
             return Resultado(ok=False, moveu=False, motivo='stopped by the operator: re-enable first',
                              robo=robo)
+        if self.marca_na_garra is not None:
+            m = self.marca_na_garra
+            return Resultado(ok=False, moveu=False, robo=robo, motivo=(
+                f'the gripper still holds the {m["marca"]} mark taken from {m["origem"]}: put it back '
+                f'first (devolver_marca) or take it out by hand and confirm (garra_esvaziada)'))
         self._rec_start()
         try:
             r = self._executar(plano, robo, t0)
@@ -1143,6 +1186,12 @@ class ExecutorRobo:
                 return self._fault(robo, f'move to home failed ({why})', None)
             moved = True
 
+        return self._run_program(prog, robo, t0, moved, steps_from_plan(plano), plano)
+
+    def _run_program(self, prog, robo, t0, moved, steps, plano=None):
+        """Run a solved Program: segments monitored (FR-07, FR-08), gripper actions, faults ->
+        retreat home. Keeps marca_na_garra up to date. Returns the Resultado."""
+        Resultado = make_result
         for i, item in enumerate(prog.solved):
             k = prog.step_of[i]
             if isinstance(item, Grip):
@@ -1154,6 +1203,13 @@ class ExecutorRobo:
                     self._trace.append({'acao': item.label, 'passo': k, 'tipo': 'garra',
                                         'garra': item.action, 't_inicio': t_g, 't_fim': self._rel(),
                                         'ok': ok})
+                if ok and item.action == 'close' and k is not None:
+                    o, d, _ = steps[k]
+                    marca = getattr(plano[k], 'marca', None) if plano else None
+                    self.marca_na_garra = {'origem': o, 'destino': d, 'passo': k, 'marca': marca}
+                elif ok and item.action == 'open':
+                    self.marca_na_garra = None
+                robo['marca_na_garra'] = self.marca_na_garra
                 if not ok:
                     if self._stop.is_set():
                         return Resultado(ok=False, moveu=moved, motivo='stopped by the operator',
@@ -1173,9 +1229,12 @@ class ExecutorRobo:
             robo['segmentos'].append(entry)
             if code == STOPPED:
                 robo['paragem'] = info
+                held = ('; the gripper holds the mark: after re-enabling, put it back '
+                        f'(devolver_marca) on {self.marca_na_garra["origem"]} or take it out by hand'
+                        if self.marca_na_garra else '')
                 return Resultado(ok=False, moveu=True, motivo=f'stopped by the operator during '
                                  f'"{item.label}" (stopped {info.get("parado_em_s")} s after the command); '
-                                 're-enable to retreat to home', passo=k, robo=robo)
+                                 're-enable to retreat to home' + held, passo=k, robo=robo)
             if code in REJECTED and not moved:
                 return Resultado(ok=False, moveu=False, motivo=f'{item.label}: the controller refused the '
                                  f'motion (code {code}): is the arm in error or the e-stop pressed?',
@@ -1189,6 +1248,61 @@ class ExecutorRobo:
         robo['tempo_s'] = round(time.monotonic() - t0, 1)
         return Resultado(ok=True, moveu=moved, robo=robo)
 
+    # -- a mark left in the gripper by a stop or a fault ----------------------------------------
+    def devolver_marca(self, lugar=None):
+        """Put the mark held in the gripper back on `lugar` (default: the place it was taken
+        from): to home first if not there, then above the place, down slowly, open, up, home.
+        Returns a Resultado like executar (plano = the return)."""
+        Resultado = make_result
+        t0 = time.monotonic()
+        robo = {'executor': self.nome, 'segmentos': [], 'devolver': True}
+        m = self.marca_na_garra
+        if m is None:
+            return Resultado(ok=False, moveu=False, motivo='no mark in the gripper', robo=robo)
+        if self._stop.is_set():
+            return Resultado(ok=False, moveu=False, motivo='stopped by the operator: re-enable first',
+                             robo=robo)
+        lugar = (lugar or m['origem']).lower()
+        robo['marca'], robo['lugar'] = dict(m), lugar
+        from types import SimpleNamespace
+        plano = [SimpleNamespace(tipo='devolver', marca=m.get('marca'), origem=lugar, destino=lugar)]
+        self._rec_start()
+        try:
+            r = self._devolver(lugar, robo, t0, plano)
+        except KeyboardInterrupt:
+            self.parar('Ctrl+C')
+            r = Resultado(ok=False, moveu=True, motivo='stopped by the operator (Ctrl+C)', robo=robo)
+        finally:
+            samples, trace, samples_ros = self._rec_stop()
+        if r.moveu:
+            self._rec_save(robo, plano, samples, trace, r, samples_ros)
+        return r
+
+    def _devolver(self, lugar, robo, t0, plano):
+        Resultado = make_result
+        try:
+            prog = plan_return(self.board, lugar, self.q_home, ik_lw2, fk_lw1, policy=self.policy,
+                               q_home=self.q_home, label=f'return the {plano[0].marca or ""} mark'.replace('  ', ' '))
+        except Unreachable as e:
+            return Resultado(ok=False, moveu=False, motivo=f'refused before moving: {e}', robo=robo)
+        out = self.fora_da_fronteira(prog)
+        if out is not None:
+            return Resultado(ok=False, moveu=False, robo=robo,
+                             motivo=f'refused before moving: "{out[0]}" leaves the TCP boundary')
+        moved = False
+        if not self.na_home(tol_deg=0.5):
+            ok, dt, why = self.recuar_para_home(robo)
+            if not ok:
+                return self._fault(robo, f'move to home failed ({why})', None)
+            moved = True
+        return self._run_program(prog, robo, t0, moved, [(lugar, lugar, 'devolver')], plano)
+
+    def garra_esvaziada(self):
+        """The operator took the mark out of the gripper by hand: forget it (the next plan opens
+        the gripper at home, on nothing)."""
+        m, self.marca_na_garra = self.marca_na_garra, None
+        return m
+
     def fora_da_fronteira(self, prog):
         return outside_boundary(self.board, prog, self.fronteira, fk_lw1)
 
@@ -1201,6 +1315,10 @@ class ExecutorRobo:
         if ok:
             robo['home'] = self._home_check()
         where = f'retreated to home in {dt:.1f} s' if ok else f'retreat to home FAILED ({msg})'
+        if self.marca_na_garra:
+            where += (f'; the gripper holds the mark from {self.marca_na_garra["origem"]}: put it back '
+                      '(devolver_marca) or take it out by hand (garra_esvaziada)')
+        robo['marca_na_garra'] = self.marca_na_garra
         return make_result(ok=False, moveu=True, motivo=f'{why}; {where}', passo=passo, robo=robo)
 
     # -- T-08(b): abort before a singular configuration ----------------------------------------

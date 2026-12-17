@@ -326,6 +326,10 @@ class Janela(QMainWindow):
                     'a marca ("Corrigir estado…").'), VERMELHO
         if self.ocupado:
             return 'O robô está a mexer-se… mãos fora do tabuleiro.', AMARELO
+        m = self._marca_na_garra()
+        if m:
+            return (f'A garra tem a marca {m.get("marca") or ""} tirada de {m["origem"]}: devolve-a '
+                    f'("Corrigir estado…" → devolver) ou tira-a à mão. Até lá o robô não joga.'), VERMELHO
         if self.incerto:
             return ('Estado INCERTO: a jogada ficou a meio. Garra vazia? Depois diz onde ficou a '
                     'marca em "Corrigir estado…".'), VERMELHO
@@ -579,6 +583,10 @@ class Janela(QMainWindow):
             self.incerto = True
             self.interrompida = d.plano if pode_recuperar(d.plano) else None
             self._anotar(f'FALHA: {d.motivo}')
+            if self._marca_na_garra() and not getattr(self.executor, 'parado', False):
+                self._atualizar()
+                self._oferecer_devolver(d.motivo)       # falha: o robô já recuou para home
+                return
             QMessageBox.warning(self, 'Jogada interrompida',
                                 f'{d.motivo}\n\nO estado real do tabuleiro é INCERTO.\n\n'
                                 f'{AVISO_GARRA}\n\nDepois usa "Corrigir estado…" para dizer onde '
@@ -614,9 +622,85 @@ class Janela(QMainWindow):
         else:
             ok, dt, msg = r
             self._anotar(f'Reativado; home: {msg} ({dt:.1f} s)' if ok else f'Reativado; home FALHOU: {msg}')
+            if ok and self._marca_na_garra():
+                self._atualizar()
+                self._oferecer_devolver('Reativado depois de uma paragem.')
+                return
+        self._atualizar()
+
+    # -- marca que ficou na garra (paragem ou falha a meio do transporte) --------------------
+    def _marca_na_garra(self):
+        return getattr(self.executor, 'marca_na_garra', None)
+
+    def _oferecer_devolver(self, motivo: str = ''):
+        """A garra ainda tem a marca: o robô devolve-a ao lugar de onde a tirou, ou o operador
+        tira-a à mão. Sem isto o próximo plano abria a garra em home e a marca caía lá."""
+        m = self._marca_na_garra()
+        if not m:
+            return
+        escolha = self._perguntar_devolver(m, motivo)
+        if escolha == 'devolver':
+            self._devolver()
+        elif escolha == 'mao':
+            self.executor.garra_esvaziada()
+            self.log.registar('comando', comando='garra_esvaziada', marca=m)
+            self._anotar(f'Marca de {m["origem"]} tirada da garra à mão: diz onde ficou em "Corrigir estado…"')
+            self._atualizar()
+
+    def _perguntar_devolver(self, m, motivo: str = '') -> str | None:
+        """'devolver', 'mao' ou None (agora não)."""
+        caixa = QMessageBox(self)
+        caixa.setIcon(QMessageBox.Warning)
+        caixa.setWindowTitle('Marca na garra')
+        caixa.setText(f'{motivo}\n\nA garra tem a marca {m.get("marca") or ""} tirada de '
+                      f'{m["origem"]}.'.strip())
+        b_dev = caixa.addButton(f'Devolver a {m["origem"]}', QMessageBox.AcceptRole)
+        b_mao = caixa.addButton('Já a tirei à mão', QMessageBox.DestructiveRole)
+        caixa.addButton('Agora não', QMessageBox.RejectRole)
+        caixa.exec_() if hasattr(caixa, 'exec_') else caixa.exec()
+        return {id(b_dev): 'devolver', id(b_mao): 'mao'}.get(id(caixa.clickedButton()))
+
+    def _devolver(self):
+        m = self._marca_na_garra()
+        self.ocupado = True
+        self._atualizar()
+        self.trabalho = Trabalho(self.executor.devolver_marca)
+        self.trabalho.feito.connect(lambda r: self._fim_devolver(r, m))
+        self.trabalho.start()
+
+    def _fim_devolver(self, r, m):
+        self.ocupado = False
+        if isinstance(r, Exception):
+            self._anotar(f'ERRO a devolver a marca: {r}')
+            QMessageBox.critical(self, 'Erro', str(r))
+        elif r.ok:
+            self.log.registar('devolver', marca=m, resultado={'ok': r.ok, 'motivo': r.motivo},
+                              robo=r.robo)
+            self._anotar(f'Marca devolvida a {m["origem"]}')
+            # jogada interrompida: a marca está outra vez no lugar de onde saiu
+            if self.incerto and self.interrompida and self.interrompida[0].origem == m['origem']:
+                self.tab = recuperar(self.tab, self.interrompida, self.reserva, 'reserva', self.log)
+                self.incerto, self.interrompida, self.aviso = False, None, None
+                self._anotar(f'Recuperado: {RECUPERAR["reserva"]}')
+            elif self.incerto:
+                QMessageBox.information(self, 'Marca devolvida',
+                                        f'A marca voltou a {m["origem"]}. Confirma o tabuleiro em '
+                                        '"Corrigir estado…".')
+        else:
+            self._anotar(f'Devolver FALHOU: {r.motivo}')
+            QMessageBox.warning(self, 'Devolver a marca', f'{r.motivo}\n\nSe a marca ainda estiver '
+                                'na garra, tira-a à mão e escolhe "Já a tirei à mão".')
+            if self._marca_na_garra() and not getattr(self.executor, 'parado', False):
+                self._atualizar()
+                self._oferecer_devolver('Não foi possível devolver a marca.')
+                return
         self._atualizar()
 
     def _corrigir(self):
+        if self._marca_na_garra() and not getattr(self.executor, 'parado', False):
+            self._oferecer_devolver()
+            if self._marca_na_garra() or self.ocupado:     # 'Agora não', ou a devolver
+                return
         # jogada interrompida: recuperação guiada (onde ficou a marca?)
         if self.incerto and self.interrompida:
             opcoes = [RECUPERAR[k] for k in RECUPERAR] + ['corrigir o tabuleiro todo à mão']

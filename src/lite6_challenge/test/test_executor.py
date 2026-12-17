@@ -2,6 +2,7 @@
 on the registered real board, solved along straight lines with the IK of LW2."""
 import math
 import pathlib
+import time
 
 import numpy as np
 import pytest
@@ -266,3 +267,94 @@ def test_joint_log_keeps_both_sources_on_the_real_arm():
     assert d['amostras_joint_states']['n'] == 11 and 'qd' not in d['amostras_joint_states']
     assert d['amostras']['t'][-1] == 1.0
 
+
+
+# --------------------------------------------------------------------------- a mark left in the gripper
+@pytest.mark.parametrize('name,b', boards())
+def test_plan_return_puts_the_mark_back_and_ends_at_home(name, b):
+    qh = E.home_q(b)
+    for place in list(b.supply) + ['b2']:
+        prog = E.plan_return(b, place, qh, E.ik_lw2, E.fk_lw1, policy=E.safety_policy(b))
+        acts = [a for a in prog.actions if not isinstance(a, E.Turn)]
+        assert [type(a).__name__ for a in acts] == ['Line', 'Line', 'Grip', 'Line', 'Line']
+        assert acts[2].action == 'open'
+        down = acts[1]
+        assert down.speed == b.cfg['speeds']['v_contacto']                    # slow near contact
+        assert np.linalg.norm(down.to - b.point(place, b.height('h_release'))) < 1e-9
+        last = [x for x in prog.solved if isinstance(x, E.Segment)][-1]
+        assert np.allclose(last.q[-1], qh)
+
+
+def _fake_executor(b, stop_on=None):
+    """An ExecutorRobo without ROS: every segment 'moves' to its last point; the one whose label
+    contains stop_on returns STOPPED (an operator stop there)."""
+    import threading
+    ex = E.ExecutorRobo.__new__(E.ExecutorRobo)
+    ex.board, ex.policy = b, E.safety_policy(b)
+    ex.log_cfg = {'joints': False, 'folder': '/tmp'}
+    ex.nome, ex.registration, ex.gripper_kind = 'fake', None, 'none'
+    ex._stop, ex._lock = threading.Event(), threading.Lock()
+    ex._rec = ex._trace = ex._t_stop = ex.sdk_rec = ex._rec_sdk = ex.set_state = ex.sdk = None
+    ex.finger, ex.move_home_speed, ex.real = None, 0.35, False
+    ex.q_home, ex.home_tip = E.home_q(b), E.home_point(b)
+    from lite6_challenge.session import software_boundary
+    ex.fronteira = software_boundary(b, ex.home_tip)
+    ex.q = ex.q_home.copy()
+    ex.marca_na_garra = None
+    ex.labels = []
+
+    def send(client, names, points, times, extra_s=10.0, monitor=None, info=None):
+        ex.labels.append(None)
+        if ex._stop_next:
+            ex._stop_next = False
+            ex._stop.set()
+            if info is not None:
+                info['parado_em_s'] = 0.05
+            return E.STOPPED
+        ex.q = np.array(points[-1], float)
+        return 0
+    ex._send, ex.arm, ex._stop_next = send, None, False
+    ex._wait_still = lambda timeout, tol=0.002: time.monotonic()
+    orig_move = ex._move
+
+    once = {'label': stop_on}
+
+    def move(seg, kind='linha', step=None, monitor='default', info=None):
+        if once['label'] and once['label'] in seg.label:
+            ex._stop_next, once['label'] = True, None       # one stop only
+        return orig_move(seg, kind, step, monitor, info)
+    ex._move = move
+    return ex
+
+
+def test_a_stop_while_carrying_keeps_the_mark_until_it_is_put_back():
+    from types import SimpleNamespace as P
+    b = boards()[0][1]
+    ex = _fake_executor(b, stop_on='carry to')
+    r = ex.executar([P(tipo='colocar', marca='X', origem='x2', destino='b2')])
+    assert not r.ok and r.moveu and 'holds the mark' in r.motivo
+    assert ex.marca_na_garra == {'origem': 'x2', 'destino': 'b2', 'passo': 0, 'marca': 'X'}
+    ex.reativar()
+    # no new plan while the mark is in the gripper: it would be dropped at home
+    r2 = ex.executar([P(tipo='colocar', marca='O', origem='o1', destino='a1')])
+    assert not r2.ok and not r2.moveu and 'x2' in r2.motivo
+    # put it back on x2: home first (the arm stopped over the board), then down slowly and open
+    r3 = ex.devolver_marca()
+    acts = [s['acao'] for s in r3.robo['segmentos']]
+    assert r3.ok and r3.moveu and ex.marca_na_garra is None, r3.motivo
+    assert acts[0].startswith('retreat') and any('release on x2' in a for a in acts)
+    assert ex.na_home()
+    r4 = ex.executar([P(tipo='colocar', marca='O', origem='o1', destino='a1')])
+    assert r4.ok
+
+
+def test_mark_taken_out_by_hand():
+    from types import SimpleNamespace as P
+    b = boards()[0][1]
+    ex = _fake_executor(b, stop_on='lift from')
+    ex.executar([P(tipo='colocar', marca='O', origem='o3', destino='c1')])
+    assert ex.marca_na_garra['origem'] == 'o3'
+    ex.reativar()
+    assert ex.garra_esvaziada()['origem'] == 'o3' and ex.marca_na_garra is None
+    assert ex.devolver_marca().motivo == 'no mark in the gripper'
+    assert ex.executar([P(tipo='colocar', marca='O', origem='o4', destino='c1')]).ok
