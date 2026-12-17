@@ -12,7 +12,7 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 gui = pytest.importorskip('lite6_galo.gui', reason='sem Qt (PyQt5 / python_qt_binding)',
                           exc_type=ImportError)
 
-from lite6_galo.plan import ExecutorSimulado  # noqa: E402
+from lite6_galo.plan import ExecutorSimulado, Resultado  # noqa: E402
 from lite6_galo.rules import O, X, Tabuleiro  # noqa: E402
 from lite6_galo.session_log import SessionLog  # noqa: E402
 
@@ -176,3 +176,44 @@ def test_linha_de_comandos(monkeypatch):
     p = gui.construir_parser()
     a = p.parse_args(['--marca-robo', 'x', '--vazios', 'x2'])
     assert a.marca_robo == 'X' and a.vazios == 'x2' and a.pessoa is None
+
+
+# --------------------------------------------------------------------------- paragem a meio
+
+class ParaAMeio(Espiao):
+    """Primeira jogada do robô interrompida (como PARAR com a marca na garra)."""
+    def executar(self, plano):
+        self.planos.append(plano)
+        if len(self.planos) == 1:
+            return Resultado(ok=False, moveu=True, motivo='stopped by the operator', passo=0)
+        return super(Espiao, self).executar(plano)
+
+
+def test_recuperar_depois_de_paragem(app, monkeypatch):
+    for nome in ('information', 'warning', 'critical'):
+        monkeypatch.setattr(gui.QMessageBox, nome, lambda *a, **k: None)
+    robo = ParaAMeio()
+    j = gui.Janela(robo, SessionLog(None), modo=1, pessoa=X)
+    j.botoes['a1'].click()
+    j.btn_robo.click()
+    esperar(j)
+    assert j.incerto and j.interrompida and 'INCERTO' in estado(j)
+    # o operador diz: "estava na garra, tirei-a à mão"
+    monkeypatch.setattr(gui.QInputDialog, 'getItem',
+                        lambda *a, **k: (gui.RECUPERAR['fora'], True))
+    j.btn_corrigir.click()
+    assert not j.incerto and j.tab.casas == {'a1': X}
+    assert 'o1' not in j.reserva.ocupados                     # o lugar ficou vazio
+    j.btn_robo.click()
+    esperar(j)
+    assert robo.planos[-1][0].origem == 'o2'
+    j.close()
+
+
+def test_corrigir_a_mao_mantem_os_lugares_vazios(janela, monkeypatch):
+    janela.btn_lugar['o3'].click()                            # o3 vazio à mão
+    respostas = iter([('a1', True), ('b2', True)])
+    monkeypatch.setattr(gui.QInputDialog, 'getText', lambda *a, **k: next(respostas))
+    janela.btn_corrigir.click()
+    assert janela.tab.casas == {'a1': X, 'b2': O}
+    assert janela.reserva.livres(O) == ['o2', 'o4']           # o1 em jogo, o3 continua vazio

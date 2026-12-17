@@ -106,6 +106,15 @@ class Reserva:
     def repor(self, lugar: str):
         self.ocupados.add(lugar)
 
+    def ajustar(self, antes: Tabuleiro, depois: Tabuleiro):
+        """Depois de o operador corrigir o tabuleiro à mão: as marcas que apareceram no
+        tabuleiro saíram dos primeiros lugares ocupados da sua cor, as que desapareceram
+        voltaram aos primeiros lugares vazios. Os lugares declarados vazios mantêm-se."""
+        for marca in MARCAS:
+            dif = depois.contar(marca) - antes.contar(marca)
+            for lugar in (self.livres(marca)[:dif] if dif > 0 else self.vazios(marca)[:-dif]):
+                (self.retirar if dif > 0 else self.repor)(lugar)
+
     def descricao(self) -> str:
         linhas = []
         for marca in MARCAS:

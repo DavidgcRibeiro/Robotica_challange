@@ -54,7 +54,8 @@ except ImportError:
 from lite6_galo.ia import melhor_jogada
 import time
 
-from lite6_galo.play import anuncio_fim, criar_executor, processar_arrumacao, processar_jogada
+from lite6_galo.play import (AVISO_GARRA, RECUPERAR, anuncio_fim, criar_executor, pode_recuperar,
+                             processar_arrumacao, processar_jogada, recuperar)
 from lite6_galo.reserva import Reserva, ler_lugares, lugares
 from lite6_galo.rules import CASAS, MARCAS, Tabuleiro, outra
 from lite6_galo.session_log import SessionLog
@@ -128,6 +129,7 @@ class Janela(QMainWindow):
         self.reserva = Reserva()
         self.modo, self.pessoa = modo, pessoa
         self.incerto = self.ocupado = False
+        self.interrompida = None        # plano da jogada que ficou a meio (paragem ou falha)
         self.aviso = None               # (texto, cor) da última recusa, mostrado até à ação seguinte
         self.t_pessoa = None            # quando entrou a última jogada da pessoa (T-06)
         self.placar = {'pessoa': 0, 'robo': 0, 'X': 0, 'O': 0, 'empate': 0}
@@ -320,11 +322,13 @@ class Janela(QMainWindow):
     def _texto_estado(self) -> tuple[str, str]:
         if getattr(self, 'tem_paragem', False) and getattr(self.executor, 'parado', False):
             return ('PARADO pelo operador. O robô não se mexe até carregares em "Reativar e voltar '
-                    'a home". Depois confirma o tabuleiro ("Corrigir estado").'), VERMELHO
+                    'a home". Se a garra tiver uma marca, tira-a à mão agora. Depois diz onde ficou '
+                    'a marca ("Corrigir estado…").'), VERMELHO
         if self.ocupado:
             return 'O robô está a mexer-se… mãos fora do tabuleiro.', AMARELO
         if self.incerto:
-            return 'Estado INCERTO depois de uma falha: confirma o tabuleiro e usa "Corrigir estado".', VERMELHO
+            return ('Estado INCERTO: a jogada ficou a meio. Garra vazia? Depois diz onde ficou a '
+                    'marca em "Corrigir estado…".'), VERMELHO
         if self.aviso:
             return self.aviso
         if self.tab.terminado():
@@ -439,6 +443,7 @@ class Janela(QMainWindow):
     def _novo_jogo(self, registar=True):
         self._ler_opcoes()
         self.tab, self.incerto, self.aviso, self.t_pessoa = Tabuleiro(), False, None, None
+        self.interrompida = None
         self.reserva = Reserva()
         if registar:
             self.log.registar('comando', comando='modo', modo=self.modo,
@@ -572,10 +577,12 @@ class Janela(QMainWindow):
             self._contar_fim()
         elif d.incerto:
             self.incerto = True
+            self.interrompida = d.plano if pode_recuperar(d.plano) else None
             self._anotar(f'FALHA: {d.motivo}')
-            QMessageBox.warning(self, 'Falha durante o movimento',
-                                f'{d.motivo}\n\nO estado real do tabuleiro é INCERTO. Confirma onde '
-                                'estão as peças e usa "Corrigir estado".')
+            QMessageBox.warning(self, 'Jogada interrompida',
+                                f'{d.motivo}\n\nO estado real do tabuleiro é INCERTO.\n\n'
+                                f'{AVISO_GARRA}\n\nDepois usa "Corrigir estado…" para dizer onde '
+                                'ficou a marca.')
         else:
             self._anotar(f'Recusada: {d.motivo}')
             self.aviso = (f'Recusada: {d.motivo}. O robô não se moveu.', VERMELHO)
@@ -610,6 +617,24 @@ class Janela(QMainWindow):
         self._atualizar()
 
     def _corrigir(self):
+        # jogada interrompida: recuperação guiada (onde ficou a marca?)
+        if self.incerto and self.interrompida:
+            opcoes = [RECUPERAR[k] for k in RECUPERAR] + ['corrigir o tabuleiro todo à mão']
+            passo = self.interrompida[0]
+            escolha, ok = QInputDialog.getItem(
+                self, 'Jogada interrompida',
+                f'{passo}\n\n{AVISO_GARRA}\n\nOnde ficou a marca?', opcoes, 0, False)
+            if not ok:
+                return
+            chaves = list(RECUPERAR)
+            if escolha in opcoes[:len(chaves)]:
+                k = chaves[opcoes.index(escolha)]
+                self.tab = recuperar(self.tab, self.interrompida, self.reserva, k, self.log)
+                self.incerto, self.interrompida, self.aviso = False, None, None
+                self._anotar(f'Recuperado: {RECUPERAR[k]}')
+                self._atualizar()
+                return
+        antes = self.tab
         atual = self.tab.para_dict() if not self.incerto else {}
         xs, ok = QInputDialog.getText(self, 'Corrigir estado', 'Casas com X (ex.: a1,b2):',
                                       text=','.join(atual.get('X', [])))
@@ -625,8 +650,8 @@ class Janela(QMainWindow):
         except ValueError as e:
             QMessageBox.warning(self, 'Estado inválido', str(e))
             return
-        self.incerto, self.aviso = False, None
-        self.reserva = Reserva.para(self.tab)
+        self.incerto, self.aviso, self.interrompida = False, None, None
+        self.reserva.ajustar(antes, self.tab)     # mantém os lugares declarados vazios
         self.log.registar('estado', origem='gui', estado=self.tab.para_dict(),
                           reserva=self.reserva.para_dict())
         self._anotar(f'Estado corrigido: X {lista(xs)}  O {lista(os_)}')
