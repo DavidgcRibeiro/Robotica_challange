@@ -73,6 +73,7 @@ class Line:
     speed: float
     label: str
     yaw: float = 0.0
+    contact: bool = False       # a final approach: it ends in contact (FR-04: <= v_contacto)
 
 
 @dataclass
@@ -141,7 +142,7 @@ def pick_actions(board, origin, tag, yaw):
     v_fast, v_slow = float(sp['v_pico']), float(sp['v_contacto'])
     return [
         Line(board.point(origin, hv), v_fast, f'{tag}: above {origin}', yaw),
-        Line(board.point(origin, hg), v_slow, f'{tag}: down to grasp {origin}', yaw),
+        Line(board.point(origin, hg), v_slow, f'{tag}: down to grasp {origin}', yaw, contact=True),
         Grip('close', f'{tag}: close on {origin}'),
         Line(board.point(origin, hv), v_slow, f'{tag}: lift from {origin}', yaw),
     ]
@@ -153,7 +154,8 @@ def place_actions(board, destination, tag, yaw):
     v_fast, v_slow = float(sp['v_pico']), float(sp['v_contacto'])
     return [
         Line(board.point(destination, hv), v_fast, f'{tag}: carry to {destination}', yaw),
-        Line(board.point(destination, hr), v_slow, f'{tag}: down to release {destination}', yaw),
+        Line(board.point(destination, hr), v_slow, f'{tag}: down to release {destination}', yaw,
+             contact=True),
         Grip('open', f'{tag}: release on {destination}'),
         Line(board.point(destination, hv), v_slow, f'{tag}: up from {destination}', yaw),
     ]
@@ -192,6 +194,9 @@ class Segment:
     q: list
     t: list
     sigma: list = field(default_factory=list)
+    s: list = field(default_factory=list)       # fingertip path length at each point (m)
+    qd: list = None                             # joint velocities at the points (velocity law)
+    parts: list = None                          # the lines of a chain (apply_velocity_law)
 
 
 class Unreachable(Exception):
@@ -215,7 +220,7 @@ def solve_line(board, p_from, yaw_from, line, q_start, ik, step=0.005, qdot_max=
     dist = float(np.linalg.norm(p_to - p_from))
     turn = abs(line.yaw - yaw_from)
     n = max(1, int(math.ceil(max(dist / step, turn / 0.05))))
-    qs, ts, sig = [], [], []
+    qs, ts, sig, ss = [], [], [], []
     state = {'q': np.asarray(q_start, float), 's': 0.0, 't': 0.0}
 
     def go(s1, depth):
@@ -246,10 +251,11 @@ def solve_line(board, p_from, yaw_from, line, q_start, ik, step=0.005, qdot_max=
         state['q'], state['s'] = q, s1
         qs.append(q)
         ts.append(state['t'])
+        ss.append(s1 * dist)
 
     for k in range(1, n + 1):
         go(k / n, 0)
-    return Segment(line.label, qs, ts, sig)
+    return Segment(line.label, qs, ts, sig, ss)
 
 
 def solve_actions(board, actions, q, p, yaw, ik, policy=None):
@@ -299,6 +305,14 @@ class Program:
     solved: list = field(default_factory=list)       # Segment / Grip, the same order
     step_of: list = field(default_factory=list)      # plan step of each action (None: home)
     yaws: list = field(default_factory=list)         # tool yaw chosen for each step (deg)
+    q0: object = None                                # joint angles where the program starts
+
+
+@dataclass
+class Chain:
+    """Consecutive straight lines run as ONE motion with the velocity law (apply_velocity_law)."""
+    label: str
+    parts: list
 
 
 HOME_LABEL = 'home configuration'
@@ -315,7 +329,7 @@ def plan_program(board, steps, q0, ik, fk, yaws_deg=YAWS_DEG, policy=None, q_hom
     if isinstance(q_home, str):
         q_home = home_q(board)
     hyaw = home_yaw(board)
-    prog = Program()
+    prog = Program(q0=np.asarray(q0, float))
     q, p, yaw = np.asarray(q0, float), tip_of(board, q0, fk), 0.0
     prog.actions.append(Grip('open', 'open at home'))
     prog.solved.append(prog.actions[-1])
@@ -412,7 +426,8 @@ def plan_return(board, place, q0, ik, fk, yaws_deg=YAWS_DEG, policy=None, q_home
         except Unreachable as e:
             first = first or str(e)
             continue
-        prog = Program(actions=list(acts), solved=list(sol), step_of=[0] * len(acts), yaws=[(y, y)])
+        prog = Program(actions=list(acts), solved=list(sol), step_of=[0] * len(acts), yaws=[(y, y)],
+                       q0=np.asarray(q0, float))
         if q_home is not None:
             seg = home_config_segment(q, q_home)
             if seg is not None:
@@ -423,6 +438,82 @@ def plan_return(board, place, q0, ik, fk, yaws_deg=YAWS_DEG, policy=None, q_home
     e = Unreachable(f'{label} to {place}', 'no tool yaw works; first problem: ' + str(first))
     e.step = 0
     raise e
+
+
+def velocity_settings(board):
+    sp = board.cfg['speeds']
+    return {'v_pico': float(sp['v_pico']), 'v_contacto': float(sp['v_contacto']),
+            'a_max': float(sp.get('a_max', 0.25)), 'qdot_max': float(sp.get('qdot_max', 0.6))}
+
+
+def apply_velocity_law(prog, board, fk=None):
+    """The velocity law (trajectory.py, FR-04) on a solved Program: every run of consecutive
+    straight lines between two gripper actions (or joint moves in place) becomes ONE Chain
+    segment, timed with the speed profile along the fingertip path: it starts and ends at rest
+    and does not stop at the corners (above the place, the transit arrives already at v_contacto
+    and the descent goes on at that speed). Each chain carries its joint velocities (for a cubic
+    interpolation in the controller) and its parts (label, first and last point, final approach
+    or not, limit) for the log and T-05."""
+    from lite6_challenge.trajectory import (enforce_monotonic_decrease, interval_times,
+                                            joint_velocities, speed_limits_profile)
+    fk = fk or fk_lw1
+    vs = velocity_settings(board)
+    out = Program(yaws=prog.yaws, q0=prog.q0)
+    q_prev = None if prog.q0 is None else np.asarray(prog.q0, float)
+    i, n = 0, len(prog.solved)
+    while i < n:
+        a, item = prog.actions[i], prog.solved[i]
+        if not isinstance(a, Line):
+            out.actions.append(a)
+            out.solved.append(item)
+            out.step_of.append(prog.step_of[i])
+            if isinstance(item, Segment):
+                q_prev = np.asarray(item.q[-1], float)
+            i += 1
+            continue
+        j = i
+        while j < n and isinstance(prog.actions[j], Line):
+            j += 1
+        lines, segs = prog.actions[i:j], prog.solved[i:j]
+        q0 = q_prev if q_prev is not None else np.asarray(segs[0].q[0], float)
+        Q, S, VL, parts, sig = [q0], [0.0], [0.0], [], []
+        for ln, sg in zip(lines, segs):
+            base = S[-1]
+            i0 = len(Q)
+            if VL:                              # a corner: the smaller of the two limits
+                VL[-1] = min(VL[-1], ln.speed) if len(Q) > 1 else VL[-1]
+            for qq, ss in zip(sg.q, sg.s or np.linspace(0, 1, len(sg.q))):
+                Q.append(np.asarray(qq, float))
+                S.append(base + float(ss))
+                VL.append(ln.speed)
+            sig += list(sg.sigma)
+            parts.append({'acao': ln.label, 'i0': i0 - 1, 'i1': len(Q) - 1, 'contacto': ln.contact,
+                          'v_max': ln.speed})
+        Q, S = np.array(Q), np.array(S)
+        v = speed_limits_profile(S, VL, vs['a_max'])
+        dt = interval_times(S, v, Q, vs['qdot_max'])
+        # monotonic decrease from the transit peak to the start of each final approach
+        ranges = []
+        for k, pt in enumerate(parts):
+            if pt['contacto'] and k > 0:
+                lo = parts[k - 1]['i0']
+                seg_v = np.where(dt[lo:pt['i0']] > 0, np.diff(S)[lo:pt['i0']] / dt[lo:pt['i0']], 0)
+                peak = lo + int(np.argmax(seg_v)) if len(seg_v) else lo
+                ranges.append((peak, pt['i1']))
+        dt = enforce_monotonic_decrease(S, dt, ranges)
+        T = np.concatenate([[0.0], np.cumsum(dt)])
+        for pt in parts:
+            pt['t0'], pt['t1'] = round(float(T[pt['i0']]), 4), round(float(T[pt['i1']]), 4)
+        qd = joint_velocities(Q, T)
+        label = ' | '.join(ln.label for ln in lines)
+        seg = Segment(label, list(Q[1:]), list(T[1:]), sig, list(S[1:]), list(qd[1:]), parts)
+        steps = [prog.step_of[k] for k in range(i, j)]
+        out.actions.append(Chain(label, parts))
+        out.solved.append(seg)
+        out.step_of.append(next((st for st in steps if st is not None), None))
+        q_prev = Q[-1]
+        i = j
+    return out
 
 
 def home_config_segment(q_from, q_home, qdot=0.6, tol=1e-6):
@@ -751,12 +842,17 @@ class ExecutorRobo:
         if monitor == 'default':
             monitor = self._runtime_monitor() if kind == 'linha' else None
         t_start = self._rel()
-        code = self._send(self.arm, JOINT_NAMES, seg.q, seg.t, monitor=monitor, info=info)
+        code = self._send(self.arm, JOINT_NAMES, seg.q, seg.t, monitor=monitor, info=info,
+                          velocities=getattr(seg, 'qd', None))
         if self._trace is not None:
-            self._trace.append({'acao': seg.label, 'passo': step, 'tipo': kind,
-                                't_inicio': t_start, 't_fim': self._rel(), 'codigo': code,
-                                'comandado': {'t': [round(float(t), 4) for t in seg.t],
-                                              'q': [[round(float(v), 6) for v in q] for q in seg.q]}})
+            entry = {'acao': seg.label, 'passo': step, 'tipo': kind,
+                     't_inicio': t_start, 't_fim': self._rel(), 'codigo': code,
+                     'comandado': {'t': [round(float(t), 4) for t in seg.t],
+                                   'q': [[round(float(v), 6) for v in q] for q in seg.q]}}
+            if getattr(seg, 'parts', None):     # the lines of a chain: T-05 finds the final approach
+                entry['partes'] = [{k: pt[k] for k in ('acao', 'contacto', 'v_max', 't0', 't1')}
+                                   for pt in seg.parts]
+            self._trace.append(entry)
         return code
 
     @staticmethod
@@ -766,7 +862,8 @@ class ExecutorRobo:
             time.sleep(0.005)
         return fut.done()
 
-    def _send(self, client, names, points, times, extra_s=10.0, monitor=None, info=None):
+    def _send(self, client, names, points, times, extra_s=10.0, monitor=None, info=None,
+              velocities=None):
         """One FollowJointTrajectory goal; returns the controller's error_code (0 = ok), STOPPED
         when the operator stopped it, or SINGULAR when the conditioning monitor aborted it.
 
@@ -778,9 +875,11 @@ class ExecutorRobo:
             return STOPPED
         goal = self._FJT.Goal()
         goal.trajectory.joint_names = list(names)
-        for q, t in zip(points, times):
+        for k, (q, t) in enumerate(zip(points, times)):
             pt = JointTrajectoryPoint()
             pt.positions = [float(v) for v in np.atleast_1d(q)]
+            if velocities is not None:          # cubic interpolation through the velocity law
+                pt.velocities = [float(v) for v in np.atleast_1d(velocities[k])]
             sec = int(t)
             pt.time_from_start = Duration(sec=sec, nanosec=int((t - sec) * 1e9))
             goal.trajectory.points.append(pt)
@@ -990,7 +1089,9 @@ class ExecutorRobo:
             sol, *_ = solve_actions(b, lines, q0, tip, yaw_now, ik_lw2, self.policy)
         except Unreachable:
             return None
-        return sol
+        prog = apply_velocity_law(Program(actions=list(lines), solved=list(sol),
+                                          step_of=[None] * len(lines), q0=np.asarray(q0, float)), b)
+        return prog.solved
 
     def recuar_para_home(self, robo=None):
         """Back to the home configuration after a fault (FR-07), after reativar() or at start-up;
@@ -1165,6 +1266,7 @@ class ExecutorRobo:
         except Unreachable as e:
             return Resultado(ok=False, moveu=False, motivo=f'refused before moving: {e}',
                              passo=getattr(e, 'step', None), robo=robo)
+        prog = apply_velocity_law(prog, self.board)       # FR-04
         out = self.fora_da_fronteira(prog)
         if out is not None:
             label, k, p = out
@@ -1285,6 +1387,7 @@ class ExecutorRobo:
                                q_home=self.q_home, label=f'return the {plano[0].marca or ""} mark'.replace('  ', ' '))
         except Unreachable as e:
             return Resultado(ok=False, moveu=False, motivo=f'refused before moving: {e}', robo=robo)
+        prog = apply_velocity_law(prog, self.board)       # FR-04
         out = self.fora_da_fronteira(prog)
         if out is not None:
             return Resultado(ok=False, moveu=False, robo=robo,

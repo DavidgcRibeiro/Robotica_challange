@@ -55,9 +55,11 @@ heights:                      # altura da PONTA DOS DEDOS acima da mesa
   # ja jogadas (25 mm) com fly_clearance:
   #   h_voo = h_grasp + height + fly_clearance = 0.011 + 0.025 + 0.015 = 51 mm
 
-speeds:
-  v_pico: 0.100
-  v_contacto: 0.020
+speeds:                       # lei de velocidade (FR-04, trajectory.py), ponta dos dedos
+  v_pico: 0.100               # m/s, pico em transito
+  v_contacto: 0.020           # m/s, maximo em toda a aproximacao final (descida ate ao contacto)
+  a_max: 0.25                 # m/s^2, rampas de aceleracao/desaceleracao (trocos parabolicos)
+  qdot_max: 0.9               # rad/s, nenhuma junta mais depressa (perto da singularidade do punho)
 
 home:                         # FR-01, T-06: configuracao FIXA das juntas (graus), igual em todas as jogadas
   q_deg: [0.0, -39.81, 8.65, 0.0, 48.45, 0.0]

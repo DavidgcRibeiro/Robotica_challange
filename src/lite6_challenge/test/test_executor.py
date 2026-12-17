@@ -175,12 +175,14 @@ def test_retreat_from_a_low_pose_goes_straight_up_then_home():
     ex = E.ExecutorRobo.__new__(E.ExecutorRobo)
     ex.board, ex.policy = b, E.safety_policy(b)
     q = E.ik_lw2(E.flange_target(b, b.point('c2', 0.015)), at_home(b))
-    up, home = ex._retreat_program(q)
+    (chain,) = ex._retreat_program(q)                       # one motion: up, then to home
+    up = chain.parts[0]
+    assert 'straight up' in up['acao'] and 'to home' in chain.parts[1]['acao']
     p_low = E.tip_of(b, q, E.fk_lw1)
-    for qq in up.q:                                         # vertical: x, y unchanged
+    for qq in chain.q[:up['i1']]:                           # vertical: x, y unchanged
         tip = E.tip_of(b, qq, E.fk_lw1)
         assert np.linalg.norm((tip - p_low)[:2]) < 1e-4
-    assert np.linalg.norm(E.tip_of(b, home.q[-1], E.fk_lw1) - E.home_point(b)) < 1e-6
+    assert np.linalg.norm(E.tip_of(b, chain.q[-1], E.fk_lw1) - E.home_point(b)) < 1e-6
 
 
 # --------------------------------------------------------------------------- FR-01, T-06: home
@@ -303,7 +305,7 @@ def _fake_executor(b, stop_on=None):
     ex.marca_na_garra = None
     ex.labels = []
 
-    def send(client, names, points, times, extra_s=10.0, monitor=None, info=None):
+    def send(client, names, points, times, extra_s=10.0, monitor=None, info=None, velocities=None):
         ex.labels.append(None)
         if ex._stop_next:
             ex._stop_next = False
@@ -358,3 +360,70 @@ def test_mark_taken_out_by_hand():
     assert ex.garra_esvaziada()['origem'] == 'o3' and ex.marca_na_garra is None
     assert ex.devolver_marca().motivo == 'no mark in the gripper'
     assert ex.executar([P(tipo='colocar', marca='O', origem='o4', destino='c1')]).ok
+
+
+# --------------------------------------------------------------------------- FR-04: the velocity law
+def _speeds(b, seg):
+    """Fingertip speed in each commanded interval of a chain (what T-05 does with the measured
+    joints): FK of the points, distance / time."""
+    from lite6_challenge.trajectory import tip_speed_profile
+    tips = np.array([E.tip_of(b, qq, E.fk_lw1) for qq in seg.q])
+    return tip_speed_profile(tips, seg.t)
+
+
+@pytest.mark.parametrize('name,b', boards())
+def test_velocity_law_on_every_approach(name, b):
+    """Transit up to v_pico, monotonic decrease to v_contacto before the contact, never above
+    v_contacto on the final approach, no stop at the corner above the place (FR-04, PR-04)."""
+    vs = E.velocity_settings(b)
+    vp, vc = vs['v_pico'], vs['v_contacto']
+    for o, d in (('x1', 'a1'), ('o4', 'c3'), ('x5', 'b2'), ('o1', 'a3')):
+        prog = E.plan_program(b, [(o, d, 't')], E.home_q(b), E.ik_lw2, E.fk_lw1,
+                              policy=E.safety_policy(b))
+        law = E.apply_velocity_law(prog, b)
+        chains = [(a, s) for a, s in zip(law.actions, law.solved) if isinstance(a, E.Chain)]
+        # home->above->down, lift->carry->down, up->home: three motions, two of them end in contact
+        assert sum(any(p['contacto'] for p in a.parts) for a, _ in chains) == 2
+        for a, seg in chains:
+            tm, v = _speeds(b, seg)
+            assert seg.qd[-1] is not None and np.allclose(seg.qd[-1], 0)         # ends at rest
+            for k, p in enumerate(a.parts):
+                inside = (tm > p['t0']) & (tm < p['t1'])
+                assert np.all(v[inside] <= p['v_max'] * 1.001)
+                if p['contacto']:
+                    assert np.all(v[inside] <= vc * 1.001)                     # final approach
+                    prev = a.parts[k - 1]
+                    trans = (tm > prev['t0']) & (tm < p['t0'])
+                    vt = v[trans]
+                    peak = int(np.argmax(vt))
+                    assert vt[peak] >= 0.95 * vp, (o, d, vt[peak])                # PR-04 peak
+                    assert np.all(np.diff(vt[peak:]) <= 1e-9)                    # monotonic
+                    corner = int(np.searchsorted(seg.t, p['t0'] - 1e-9))
+                    assert v[max(corner - 1, 0)] >= 0.5 * vc                     # no stop on top
+
+
+def test_speed_profile_is_a_trapezoid():
+    from lite6_challenge.trajectory import interval_times, speed_limits_profile
+    s = np.linspace(0, 0.2, 401)                   # 200 mm in 0.5 mm steps
+    lim = np.where(s < 0.15, 0.1, 0.02)            # transit, then a final approach
+    v = speed_limits_profile(s, lim, 0.25)
+    assert v[0] == 0 and v[-1] == 0
+    assert v.max() == pytest.approx(0.1)
+    i150 = np.searchsorted(s, 0.15)
+    assert v[i150] == pytest.approx(0.02, rel=1e-6)     # arrives at v_contacto, does not stop
+    assert np.all(v[i150:-5] <= 0.02 + 1e-12)
+    # ramps of constant acceleration: v^2 grows linearly with s
+    acc = np.diff(v[:40] ** 2) / np.diff(s[:40]) / 2
+    assert acc == pytest.approx(0.25)
+    dt = interval_times(s, v)
+    assert dt.sum() == pytest.approx(0.15 / 0.1 + 0.05 / 0.02, rel=0.1)
+
+
+def test_joint_speed_cap_keeps_the_decrease_monotonic():
+    from lite6_challenge.trajectory import enforce_monotonic_decrease
+    s = np.linspace(0, 0.1, 11)
+    dt = np.full(10, 0.1)                    # 0.1 m/s ...
+    dt[3] = 0.5                              # ... a slow interval (a fast wrist) after the peak
+    dt2 = enforce_monotonic_decrease(s, dt, [(0, 10)])
+    v = np.diff(s) / dt2
+    assert np.all(np.diff(v) <= 1e-12) and v[3] == pytest.approx(0.02)
