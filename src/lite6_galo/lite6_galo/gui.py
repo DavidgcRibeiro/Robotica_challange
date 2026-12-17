@@ -9,12 +9,20 @@ as regras, a IA e o registo da sessão: só muda a forma de jogar.
 
 Na janela:
   * tabuleiro como o robô o vê: fila 1 em baixo (do lado do robô), a à esquerda;
-  * modo 1 (robô contra pessoa): pões a tua peça À MÃO e clicas na casa; na vez do
-    robô, ele mostra a casa que escolheu e só joga quando carregas no botão verde
-    (pausa de segurança: mãos fora do tabuleiro);
+  * modo 1 (robô contra pessoa): escolhe-se com que marca joga o robô; pões a tua
+    peça À MÃO e clicas na casa (ou escreves a jogada); na vez do robô, ele mostra a
+    casa que escolheu e só joga quando carregas no botão verde (pausa de segurança);
   * modo 2: clicas na casa e o robô põe lá a peça de quem tem a vez;
-  * placar da sessão, registo das jogadas, Arrumar, Novo jogo e Corrigir estado
-    (depois de uma falha a meio, quando o estado real ficou incerto).
+  * caixa "Jogada": escreve-se a jogada (b2, d4, ...). Uma jogada ilegal (casa
+    ocupada ou inexistente, fora de vez, depois do fim) é RECUSADA com o motivo e o
+    robô não se mexe (FR-06, T-07 a). Clicar numa casa ocupada também é recusado;
+  * reservas (FR-05): os lugares x1..x5 e o1..o4 são botões: clicar marca um lugar
+    como vazio (deixado vazio à mão) ou de novo ocupado. O robô tira do primeiro
+    lugar ocupado; sem marcas, "reserva vazia" sem movimento. "Pegar em…" pede a
+    preensão num lugar escolhido (recusada se estiver vazio: T-07 c);
+  * anúncio do fim do ponto de vista do robô (vitória, derrota, empate: T-07 b),
+    placar, registo, tempo de ciclo de cada jogada do robô (T-06), Arrumar, Novo
+    jogo e Corrigir estado (depois de uma falha a meio, quando o estado ficou incerto).
 
 O robô corre numa thread à parte para a janela continuar a responder. A janela NÃO
 para o braço: para isso está a paragem de emergência.
@@ -31,18 +39,22 @@ try:                                    # o Qt do ROS 2 (rqt/RViz) ou o PyQt5 in
     from python_qt_binding.QtGui import QFont
     from python_qt_binding.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFrame,
                                              QGridLayout, QHBoxLayout, QInputDialog, QLabel,
-                                             QListWidget, QMainWindow, QMessageBox, QPushButton,
-                                             QRadioButton, QVBoxLayout, QWidget)
+                                             QLineEdit, QListWidget, QMainWindow, QMessageBox,
+                                             QPushButton, QRadioButton, QVBoxLayout, QWidget)
 except ImportError:
     from PyQt5.QtCore import Qt, QThread, pyqtSignal as Signal
     from PyQt5.QtGui import QFont
     from PyQt5.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFrame, QGridLayout,
-                                 QHBoxLayout, QInputDialog, QLabel, QListWidget, QMainWindow,
-                                 QMessageBox, QPushButton, QRadioButton, QVBoxLayout, QWidget)
+                                 QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
+                                 QMainWindow, QMessageBox, QPushButton, QRadioButton, QVBoxLayout,
+                                 QWidget)
 
 from lite6_galo.ia import melhor_jogada
-from lite6_galo.play import criar_executor, processar_arrumacao, processar_jogada
-from lite6_galo.rules import CASAS, Tabuleiro, outra
+import time
+
+from lite6_galo.play import anuncio_fim, criar_executor, processar_arrumacao, processar_jogada
+from lite6_galo.reserva import Reserva, ler_lugares, lugares
+from lite6_galo.rules import CASAS, MARCAS, Tabuleiro, outra
 from lite6_galo.session_log import SessionLog
 
 COR = {'X': '#c0392b', 'O': '#2563eb'}          # as cores das marcas no Gazebo
@@ -68,6 +80,9 @@ QPushButton#casa {{ border-radius: 0; border: none; background: {FUNDO}; font-si
                     font-weight: 800; }}
 QPushButton#casa:hover {{ background: #ebe5d8; }}
 QPushButton#casa:disabled {{ background: {FUNDO}; }}
+QPushButton#lugar {{ padding: 4px 0; min-width: 38px; font-weight: 700; }}
+QLineEdit {{ padding: 7px 10px; border-radius: 8px; border: 1px solid #d6d0c4; background: white;
+             color: {TEXTO}; font-size: 15px; }}
 QListWidget {{ background: white; border: 1px solid #e5e1d8; border-radius: 8px; color: {TEXTO}; }}
 """
 
@@ -105,8 +120,11 @@ class Janela(QMainWindow):
         super().__init__()
         self.executor, self.log = executor, log
         self.tab = Tabuleiro()
+        self.reserva = Reserva()
         self.modo, self.pessoa = modo, pessoa
         self.incerto = self.ocupado = False
+        self.aviso = None               # (texto, cor) da última recusa, mostrado até à ação seguinte
+        self.t_pessoa = None            # quando entrou a última jogada da pessoa (T-06)
         self.placar = {'pessoa': 0, 'robo': 0, 'X': 0, 'O': 0, 'empate': 0}
         self.trabalho = None
         self.setWindowTitle('Jogo do Galo · Lite 6')
@@ -174,7 +192,7 @@ class Janela(QMainWindow):
         dir_.addWidget(self.estado)
 
         self.btn_robo = QPushButton('', objectName='robo')
-        self.btn_robo.clicked.connect(self._robo_joga)
+        self.btn_robo.clicked.connect(lambda: self._robo_joga())   # clicked traz um bool
         dir_.addWidget(self.btn_robo)
 
         cartao = QFrame(objectName='cartao')
@@ -190,9 +208,9 @@ class Janela(QMainWindow):
         linha_modo.addWidget(self.r2)
         c.addLayout(linha_modo)
         linha_marca = QHBoxLayout()
-        linha_marca.addWidget(QLabel('Eu jogo com'))
+        linha_marca.addWidget(QLabel('O robô joga com'))
         self.marca = QComboBox()
-        self.marca.addItems(['X (começo)', 'O'])
+        self.marca.addItems(['O (a pessoa começa)', 'X (o robô começa)'])
         self.marca.setCurrentIndex(0 if self.pessoa == 'X' else 1)
         linha_marca.addWidget(self.marca)
         linha_marca.addStretch()
@@ -214,6 +232,43 @@ class Janela(QMainWindow):
             botoes.addWidget(b)
         c.addLayout(botoes)
         dir_.addWidget(cartao)
+
+        # -------- escrever uma jogada (também as ilegais: T-07 a)
+        linha_jogada = QHBoxLayout()
+        self.entrada = QLineEdit()
+        self.entrada.setPlaceholderText('Jogada (ex.: b2) e Enter')
+        self.entrada.returnPressed.connect(self._enviar)
+        self.btn_enviar = QPushButton('Enviar')
+        self.btn_enviar.clicked.connect(self._enviar)
+        linha_jogada.addWidget(self.entrada, 1)
+        linha_jogada.addWidget(self.btn_enviar)
+        dir_.addLayout(linha_jogada)
+
+        # -------- reservas (FR-05): um botão por lugar; clicar = vazio / ocupado
+        cart_res = QFrame(objectName='cartao')
+        r = QVBoxLayout(cart_res)
+        r.setSpacing(6)
+        topo = QHBoxLayout()
+        topo.addWidget(QLabel('<b>Reservas</b>  <span style="color:#6b7280">'
+                              '(clica num lugar deixado vazio à mão)</span>'))
+        topo.addStretch()
+        self.btn_pegar = QPushButton('Pegar em…')
+        self.btn_pegar.setToolTip('Pedido de preensão num lugar escolhido (recusado se estiver vazio)')
+        self.btn_pegar.clicked.connect(self._pegar)
+        topo.addWidget(self.btn_pegar)
+        r.addLayout(topo)
+        self.btn_lugar = {}
+        for m in MARCAS:
+            fila = QHBoxLayout()
+            fila.addWidget(QLabel(f'<b style="color:{COR[m]}">{m}</b>'))
+            for lugar in lugares(m):
+                b = QPushButton(lugar, objectName='lugar')
+                b.clicked.connect(lambda _=False, l=lugar: self._alternar_lugar(l))
+                fila.addWidget(b)
+                self.btn_lugar[lugar] = b
+            fila.addStretch()
+            r.addLayout(fila)
+        dir_.addWidget(cart_res)
 
         self.lbl_placar = QLabel('')
         self.lbl_placar.setTextFormat(Qt.RichText)
@@ -242,12 +297,16 @@ class Janela(QMainWindow):
             return 'O robô está a mexer-se… mãos fora do tabuleiro.', AMARELO
         if self.incerto:
             return 'Estado INCERTO depois de uma falha: confirma o tabuleiro e usa "Corrigir estado".', VERMELHO
+        if self.aviso:
+            return self.aviso
         if self.tab.terminado():
             v = self.tab.vencedor()
-            if v and self.modo == 1:
-                return ('Ganhaste!' if v == self.pessoa else 'O robô ganhou.') + \
-                    '  Arrumar ou Novo jogo.', VERDE if v == self.pessoa else TEXTO
-            return f'{self.tab.mensagem_fim()}  Arrumar ou Novo jogo.', TEXTO
+            texto = anuncio_fim(self.tab, self.pessoa if self.modo == 1 else None)
+            cor = VERDE if (self.modo == 1 and v == self.pessoa) else TEXTO
+            return f'{texto}  Arrumar ou Novo jogo.', cor
+        if self.vez_do_robo and not self.reserva.livres(self.tab.vez):
+            return (f'Reserva de {self.tab.vez} vazia: o robô não tem com que jogar. '
+                    'Repõe marcas (clica nos lugares) ou Arrumar / Novo jogo.', VERMELHO)
         if self.vez_do_robo:
             return f'Vez do robô ({self.tab.vez}): vai jogar em {self.casa_robo}. ' \
                    'Tira as mãos do tabuleiro e carrega no botão verde.', TEXTO
@@ -271,14 +330,27 @@ class Janela(QMainWindow):
             b.setStyleSheet(f'QPushButton {{ background: {fundo}; color: {cor}; border: none; '
                             f'border-radius: 0; font-size: 58px; font-weight: 800; }}'
                             f'QPushButton:hover:enabled {{ background: #ebe5d8; }}')
-            livre = casa not in self.tab.casas
-            b.setEnabled(livre and not self.ocupado and not self.incerto
-                         and not self.tab.terminado() and not self.vez_do_robo)
+            # clicáveis mesmo ocupadas, fora de vez ou depois do fim: a jogada é RECUSADA
+            # com o motivo (T-07 a); só se bloqueiam com o robô a mexer ou o estado incerto
+            b.setEnabled(not self.ocupado and not self.incerto)
         texto, cor = self._texto_estado()
         self.estado.setText(texto)
         self.estado.setStyleSheet(f'color: {cor};')
         self.btn_robo.setVisible(self.vez_do_robo)
-        self.btn_robo.setEnabled(not self.ocupado)
+        self.btn_robo.setEnabled(not self.ocupado and bool(self.reserva.livres(self.tab.vez)))
+        livre = not self.ocupado and not self.incerto
+        self.entrada.setEnabled(livre)
+        self.btn_enviar.setEnabled(livre)
+        self.btn_pegar.setEnabled(livre and not self.tab.terminado()
+                                  and (self.vez_do_robo or self.modo == 2))
+        for lugar, b in self.btn_lugar.items():
+            cheio = lugar in self.reserva.ocupados
+            m = lugar[0].upper()
+            b.setStyleSheet(f'QPushButton {{ background: {COR[m] if cheio else "white"}; '
+                            f'color: {"white" if cheio else "#a8a29e"}; '
+                            f'border: 1px solid {COR[m] if cheio else "#d6d0c4"}; }}')
+            b.setToolTip(f'{lugar}: {"com marca" if cheio else "vazio"} (clica para mudar)')
+            b.setEnabled(livre)
         self.btn_robo.setText(f'▶  Robô joga em {self.casa_robo}  (mãos fora)' if self.casa_robo else '')
         for b in (self.btn_novo, self.btn_arrumar, self.r1, self.r2, self.marca):
             b.setEnabled(not self.ocupado)
@@ -314,14 +386,14 @@ class Janela(QMainWindow):
             self.placar['pessoa' if v == self.pessoa else 'robo'] += 1
         else:
             self.placar[v] += 1
-        self._anotar(f'Fim: {self.tab.mensagem_fim()}')
+        self._anotar(f'Fim: {anuncio_fim(self.tab, self.pessoa if self.modo == 1 else None)}')
         self.log.registar('placar', modo=self.modo, pessoa=self.pessoa if self.modo == 1 else None,
                           resultado=self.tab.resultado(), placar=dict(self.placar))
 
     # ------------------------------------------------------------------ ações
     def _ler_opcoes(self):
         self.modo = 1 if self.r1.isChecked() else 2
-        self.pessoa = 'X' if self.marca.currentIndex() == 0 else 'O'
+        self.pessoa = 'X' if self.marca.currentIndex() == 0 else 'O'     # a outra é a do robô
 
     def _opcoes_mudaram(self, *_):
         if not self.tab.casas and not self.ocupado and not self.incerto:
@@ -331,44 +403,105 @@ class Janela(QMainWindow):
 
     def _novo_jogo(self, registar=True):
         self._ler_opcoes()
-        self.tab, self.incerto = Tabuleiro(), False
+        self.tab, self.incerto, self.aviso, self.t_pessoa = Tabuleiro(), False, None, None
+        self.reserva = Reserva()
         if registar:
             self.log.registar('comando', comando='modo', modo=self.modo,
                               pessoa=self.pessoa if self.modo == 1 else None,
-                              robo=outra(self.pessoa) if self.modo == 1 else None)
+                              robo=outra(self.pessoa) if self.modo == 1 else None,
+                              reserva=self.reserva.para_dict())
         self._atualizar()
 
     def _pedir_novo(self):
         if self.tab.casas and QMessageBox.question(
                 self, 'Novo jogo',
-                'O robô assume que o tabuleiro está vazio e as peças na reserva por ordem '
-                '(x1…x5, o1…o4). Já as repuseste à mão?') != QMessageBox.Yes:
+                'O robô assume que o tabuleiro está vazio e as reservas cheias '
+                '(x1…x5, o1…o4). Já repuseste as peças à mão? (Lugares que fiquem vazios '
+                'marcam-se depois a clicar neles.)') != QMessageBox.Yes:
             return
         self.log.registar('estado', origem='novo', estado={})
         self._anotar('Novo jogo')
         self._novo_jogo()
 
     def _clicar(self, casa: str):
-        if self.ocupado or self.incerto or self.vez_do_robo or casa in self.tab.casas:
+        self._jogar(casa)
+
+    def _enviar(self):
+        texto = self.entrada.text().strip()
+        if texto:
+            self.entrada.clear()
+            self._jogar(texto)
+
+    def _jogar(self, texto: str):
+        """Uma jogada escrita ou clicada. Tudo passa por processar_jogada: as ilegais
+        são recusadas com o motivo e o executor nunca é chamado (FR-06)."""
+        if self.ocupado or self.incerto:
             return
+        self.aviso = None
         if self.modo == 1:              # a pessoa já pôs a peça à mão
-            d = processar_jogada(self.tab, casa, self.executor, self.log, quem='pessoa', manual=True)
-            self._depois(d, f'Tu ({self.pessoa}) em {casa}')
+            d = processar_jogada(self.tab, texto, self.executor, self.log, quem='pessoa',
+                                 manual=True, reserva=self.reserva, pessoa=self.pessoa)
+            if d.aceite:
+                self.t_pessoa = time.monotonic()
+            self._depois(d, f'Tu ({self.pessoa}) em {d.jogada.casa if d.jogada else texto}')
         else:
             marca = self.tab.vez
-            self._no_robo(lambda: processar_jogada(self.tab, casa, self.executor, self.log),
-                          f'Robô pôs {marca} em {casa}')
+            self._no_robo(lambda: processar_jogada(self.tab, texto, self.executor, self.log,
+                                                   reserva=self.reserva),
+                          f'Robô pôs {marca} em {texto}')
 
-    def _robo_joga(self):
+    def _robo_joga(self, origem: str | None = None):
         if self.ocupado or not self.vez_do_robo or not self.casa_robo:
             return
-        casa, marca = self.casa_robo, self.tab.vez
-        self._no_robo(lambda: processar_jogada(self.tab, casa, self.executor, self.log, quem='robô'),
-                      f'Robô ({marca}) em {casa}')
+        self.aviso = None
+        casa, marca, t0 = self.casa_robo, self.tab.vez, self.t_pessoa
+        self._no_robo(lambda: processar_jogada(self.tab, casa, self.executor, self.log,
+                                               quem='robô', reserva=self.reserva,
+                                               origem=origem, t_inicio=t0),
+                      f'Robô ({marca}) em {casa}' + (f' (de {origem})' if origem else ''))
+
+    def _pegar(self):
+        """Pedido explícito de preensão num lugar (T-07 c): recusado se estiver vazio."""
+        if self.ocupado or self.incerto or self.tab.terminado():
+            return
+        marca = self.tab.vez
+        opcoes = lugares(marca)
+        lugar, ok = QInputDialog.getItem(self, 'Pegar em…',
+                                         f'Lugar da reserva de {marca} de onde o robô pega:',
+                                         opcoes, 0, False)
+        if not ok:
+            return
+        if self.modo == 1:
+            self._robo_joga(origem=lugar)
+        else:
+            casa, ok = QInputDialog.getText(self, 'Pegar em…', f'Casa onde pousar o {marca}:')
+            if not ok or not casa.strip():
+                return
+            self.aviso = None
+            self._no_robo(lambda: processar_jogada(self.tab, casa.strip(), self.executor, self.log,
+                                                   reserva=self.reserva, origem=lugar),
+                          f'Robô pôs {marca} em {casa.strip()} (de {lugar})')
+
+    def _alternar_lugar(self, lugar: str):
+        """Declara um lugar como vazio (marca tirada à mão) ou de novo com marca."""
+        if self.ocupado or self.incerto:
+            return
+        self.aviso = None
+        if lugar in self.reserva.ocupados:
+            self.reserva.retirar(lugar)
+            acao, texto = 'vazio', f'Reserva: {lugar} vazio'
+        else:
+            self.reserva.repor(lugar)
+            acao, texto = 'repor', f'Reserva: {lugar} com marca'
+        self.log.registar('reserva', comando=acao, lugares=[lugar],
+                          reserva=self.reserva.para_dict())
+        self._anotar(texto)
+        self._atualizar()
 
     def _arrumar(self):
         n = len(self.tab.casas)
-        self._no_robo(lambda: processar_arrumacao(self.tab, self.executor, self.log),
+        self.aviso = None
+        self._no_robo(lambda: processar_arrumacao(self.tab, self.executor, self.log, self.reserva),
                       f'Arrumado: {n} peças de volta à reserva', arrumar=True)
 
     def _no_robo(self, funcao, descricao: str, arrumar: bool = False):
@@ -387,13 +520,19 @@ class Janela(QMainWindow):
             return
         if arrumar and d.aceite:
             self._anotar(descricao)
+            reserva = self.reserva           # a arrumação já pôs as marcas nos lugares vazios
             self._novo_jogo()
+            self.reserva = reserva
+            self._atualizar()
             return
         self._depois(d, descricao)
 
     def _depois(self, d, descricao: str):
         if d.aceite:
             self.tab = d.tabuleiro
+            if d.tempos and 'ciclo_s' in d.tempos:
+                descricao += (f'  ·  ciclo {d.tempos["ciclo_s"]:.1f} s '
+                              f'(robô {d.tempos["execucao_s"]:.1f} s)')
             self._anotar(descricao)
             self._contar_fim()
         elif d.incerto:
@@ -404,6 +543,7 @@ class Janela(QMainWindow):
                                 'estão as peças e usa "Corrigir estado".')
         else:
             self._anotar(f'Recusada: {d.motivo}')
+            self.aviso = (f'Recusada: {d.motivo}. O robô não se moveu.', VERMELHO)
             if d.plano:                 # recusada pelo planeamento: o robô não se moveu
                 QMessageBox.information(self, 'Jogada recusada',
                                         f'{d.motivo}\n\nO robô não se moveu.')
@@ -425,8 +565,10 @@ class Janela(QMainWindow):
         except ValueError as e:
             QMessageBox.warning(self, 'Estado inválido', str(e))
             return
-        self.incerto = False
-        self.log.registar('estado', origem='gui', estado=self.tab.para_dict())
+        self.incerto, self.aviso = False, None
+        self.reserva = Reserva.para(self.tab)
+        self.log.registar('estado', origem='gui', estado=self.tab.para_dict(),
+                          reserva=self.reserva.para_dict())
         self._anotar(f'Estado corrigido: X {lista(xs)}  O {lista(os_)}')
         self._atualizar()
 
@@ -441,7 +583,12 @@ class Janela(QMainWindow):
 def construir_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog='gui', description='Jogo do galo com o Lite 6, em janela.')
     p.add_argument('--modo', type=int, choices=(1, 2), default=1)
-    p.add_argument('--pessoa', type=str.upper, choices=('X', 'O'), default='X')
+    p.add_argument('--pessoa', type=str.upper, choices=('X', 'O'), default=None,
+                   help='modo 1: a marca da pessoa (por defeito X)')
+    p.add_argument('--marca-robo', type=str.upper, choices=('X', 'O'), default=None,
+                   help='modo 1: com que marca joga o robô (por defeito O)')
+    p.add_argument('--vazios', default=None, metavar='LUGARES',
+                   help='lugares das reservas deixados vazios à mão, ex.: x2,x4')
     p.add_argument('--robo', action='store_true', help='executa no robô (Gazebo ou real)')
     p.add_argument('--registo-tabuleiro', default=None, metavar='FICH')
     p.add_argument('--garra', default='sim', choices=('sim', 'real', 'nenhuma'))
@@ -458,8 +605,12 @@ def main(argv=None) -> int:
     Path(args.logs).mkdir(parents=True, exist_ok=True)
     with SessionLog(args.logs) as log:
         log.registar('inicio', executor=executor.nome, modo='gui', estado={})
-        janela = Janela(executor, log, args.modo, args.pessoa)
-        janela.resize(920, 600)
+        pessoa = args.pessoa or (outra(args.marca_robo) if args.marca_robo else 'X')
+        janela = Janela(executor, log, args.modo, pessoa)
+        for lugar in ler_lugares(args.vazios):
+            janela.reserva.retirar(lugar)
+        janela._atualizar()
+        janela.resize(980, 720)
         janela.show()
         return app.exec_() if hasattr(app, 'exec_') else app.exec()
 

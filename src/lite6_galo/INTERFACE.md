@@ -67,7 +67,13 @@ mostra o resultado no formato do critério de aceitação:
 corre no Gazebo (ou no robô real), parando antes de cada caso para se preparar a posição.
 O registo fica em `logs/` como evidência para o relatório.
 
-Na sessão (forma reduzida), no `play --modo 1`: duas jogadas legais e duas ilegais escritas pelo
+A janela gráfica (`ros2 run lite6_galo gui`, do David) faz o mesmo: a caixa **Jogada** aceita
+qualquer texto (também `d4`, uma casa ocupada ou uma jogada fora de vez, que são recusadas com o
+motivo, em vermelho, sem o robô se mexer), as casas continuam clicáveis para se ver a recusa, os
+lugares das **Reservas** são botões (clicar = lugar vazio / com marca), **Pegar em…** pede a
+preensão num lugar escolhido, e o fim é anunciado do ponto de vista do robô.
+
+Na sessão (forma reduzida), no `play --modo 1` (ou na janela): duas jogadas legais e duas ilegais escritas pelo
 docente; uma posição a uma jogada do fim com `carregar F.json`; e `vazio x2` seguido de
 `pegar x2 CASA` para o pedido de preensão num lugar vazio.
 
@@ -126,6 +132,7 @@ ros2 run lite6_galo play --X a1,b2 --O c3 --arrumar     # devolve as marcas à r
 ros2 run lite6_galo run_t07                        # T-07 (a), (b), (c), executor simulado
 ros2 run lite6_galo run_t07 --robo --garra sim --preparar   # T-07 no Gazebo, caso a caso
 ros2 run lite6_galo play --modo 1 --robo --garra sim        # jogo contra o robô no Gazebo
+ros2 run lite6_galo gui --robo --garra sim --marca-robo O   # o mesmo, em janela
 ```
 
 Sem ROS, a partir de `src/lite6_galo`: `python -m lite6_galo.play ...`
