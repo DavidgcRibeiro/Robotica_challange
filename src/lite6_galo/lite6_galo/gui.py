@@ -36,14 +36,16 @@ from pathlib import Path
 
 try:                                    # o Qt do ROS 2 (rqt/RViz) ou o PyQt5 instalado à parte
     from python_qt_binding.QtCore import Qt, QThread, Signal
-    from python_qt_binding.QtGui import QFont
+    from python_qt_binding.QtGui import QFont, QKeySequence
+    from python_qt_binding.QtWidgets import QShortcut
     from python_qt_binding.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFrame,
                                              QGridLayout, QHBoxLayout, QInputDialog, QLabel,
                                              QLineEdit, QListWidget, QMainWindow, QMessageBox,
                                              QPushButton, QRadioButton, QVBoxLayout, QWidget)
 except ImportError:
     from PyQt5.QtCore import Qt, QThread, pyqtSignal as Signal
-    from PyQt5.QtGui import QFont
+    from PyQt5.QtGui import QFont, QKeySequence
+    from PyQt5.QtWidgets import QShortcut
     from PyQt5.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFrame, QGridLayout,
                                  QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
                                  QMainWindow, QMessageBox, QPushButton, QRadioButton, QVBoxLayout,
@@ -76,6 +78,9 @@ QPushButton:disabled {{ color: #a8a29e; background: #f3f1ec; }}
 QPushButton#robo {{ background: {VERDE}; color: white; border: none; font-size: 15px;
                     padding: 12px 16px; }}
 QPushButton#robo:disabled {{ background: #a7c4b1; }}
+QPushButton#parar {{ background: {VERMELHO}; color: white; border: none; font-size: 17px;
+                     font-weight: 800; padding: 12px 16px; }}
+QPushButton#parar:disabled {{ background: #e7b4b4; }}
 QPushButton#casa {{ border-radius: 0; border: none; background: {FUNDO}; font-size: 58px;
                     font-weight: 800; }}
 QPushButton#casa:hover {{ background: #ebe5d8; }}
@@ -195,6 +200,24 @@ class Janela(QMainWindow):
         self.btn_robo.clicked.connect(lambda: self._robo_joga())   # clicked traz um bool
         dir_.addWidget(self.btn_robo)
 
+        # FR-08: paragem do operador. Funciona a qualquer momento (o robô corre noutra thread) e o
+        # robô fica parado até "Reativar"; atalho: tecla Esc, em qualquer parte da janela.
+        linha_paragem = QHBoxLayout()
+        self.btn_parar = QPushButton('■  PARAR', objectName='parar')
+        self.btn_parar.clicked.connect(self._parar)
+        self.btn_reativar = QPushButton('Reativar e voltar a home')
+        self.btn_reativar.clicked.connect(self._reativar)
+        linha_paragem.addWidget(self.btn_parar, 2)
+        linha_paragem.addWidget(self.btn_reativar, 1)
+        dir_.addLayout(linha_paragem)
+        self.tem_paragem = hasattr(self.executor, 'parar')
+        for b in (self.btn_parar, self.btn_reativar):
+            b.setVisible(self.tem_paragem)
+        if self.tem_paragem:
+            self.atalho_parar = QShortcut(QKeySequence(Qt.Key_Escape), self)
+            self.atalho_parar.setContext(Qt.ApplicationShortcut)
+            self.atalho_parar.activated.connect(self._parar)
+
         cartao = QFrame(objectName='cartao')
         c = QVBoxLayout(cartao)
         linha_modo = QHBoxLayout()
@@ -280,7 +303,9 @@ class Janela(QMainWindow):
         self.lista = QListWidget()
         self.lista.setMinimumHeight(170)
         dir_.addWidget(self.lista, 1)
-        aviso = QLabel('Para parar o braço: paragem de emergência.', objectName='sub')
+        aviso = QLabel('PARAR (ou Esc) corta o movimento; a paragem de emergência fica como último '
+                       'recurso.', objectName='sub')
+        aviso.setWordWrap(True)
         dir_.addWidget(aviso)
         h.addLayout(dir_, 1)
 
@@ -293,6 +318,9 @@ class Janela(QMainWindow):
                 and self.tab.vez != self.pessoa)
 
     def _texto_estado(self) -> tuple[str, str]:
+        if getattr(self, 'tem_paragem', False) and getattr(self.executor, 'parado', False):
+            return ('PARADO pelo operador. O robô não se mexe até carregares em "Reativar e voltar '
+                    'a home". Depois confirma o tabuleiro ("Corrigir estado").'), VERMELHO
         if self.ocupado:
             return 'O robô está a mexer-se… mãos fora do tabuleiro.', AMARELO
         if self.incerto:
@@ -356,6 +384,13 @@ class Janela(QMainWindow):
             b.setEnabled(not self.ocupado)
         self.btn_arrumar.setEnabled(not self.ocupado and not self.incerto and bool(self.tab.casas))
         self.btn_corrigir.setEnabled(not self.ocupado)
+        parado = self.tem_paragem and getattr(self.executor, 'parado', False)
+        self.btn_parar.setEnabled(self.tem_paragem and not parado)
+        self.btn_reativar.setEnabled(self.tem_paragem and parado and not self.ocupado)
+        if parado and not self.ocupado:         # nada se mexe até reativar
+            for b in (self.btn_robo, self.btn_arrumar, self.btn_pegar, self.btn_enviar, self.entrada,
+                      *self.botoes.values()):
+                b.setEnabled(False)
         self.marca.setEnabled(not self.ocupado and self.r1.isChecked())
         nome = getattr(self.executor, 'nome', '?')
         self.sub.setText(f'{"Robô contra pessoa" if self.modo == 1 else "O robô põe as duas marcas"}'
@@ -547,6 +582,31 @@ class Janela(QMainWindow):
             if d.plano:                 # recusada pelo planeamento: o robô não se moveu
                 QMessageBox.information(self, 'Jogada recusada',
                                         f'{d.motivo}\n\nO robô não se moveu.')
+        self._atualizar()
+
+    def _parar(self):
+        """FR-08: corta o movimento em curso (< 1 s) e fica parado até Reativar."""
+        self.executor.parar('GUI')
+        self._anotar('PARAGEM do operador')
+        self._atualizar()
+
+    def _reativar(self):
+        def tarefa():
+            self.executor.reativar()
+            return self.executor.recuar_para_home()
+        self.ocupado = True
+        self._atualizar()
+        self.trabalho = Trabalho(tarefa)
+        self.trabalho.feito.connect(self._fim_reativar)
+        self.trabalho.start()
+
+    def _fim_reativar(self, r):
+        self.ocupado = False
+        if isinstance(r, Exception):
+            self._anotar(f'ERRO a reativar: {r}')
+        else:
+            ok, dt, msg = r
+            self._anotar(f'Reativado; home: {msg} ({dt:.1f} s)' if ok else f'Reativado; home FALHOU: {msg}')
         self._atualizar()
 
     def _corrigir(self):
