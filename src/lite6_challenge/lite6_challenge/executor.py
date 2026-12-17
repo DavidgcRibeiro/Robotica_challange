@@ -443,7 +443,8 @@ def plan_return(board, place, q0, ik, fk, yaws_deg=YAWS_DEG, policy=None, q_home
 def velocity_settings(board):
     sp = board.cfg['speeds']
     return {'v_pico': float(sp['v_pico']), 'v_contacto': float(sp['v_contacto']),
-            'a_max': float(sp.get('a_max', 0.25)), 'qdot_max': float(sp.get('qdot_max', 0.6))}
+            'a_max': float(sp.get('a_max', 0.25)), 'qdot_max': float(sp.get('qdot_max', 0.6)),
+            'settle': float(sp.get('settle', 0.008))}
 
 
 def apply_velocity_law(prog, board, fk=None):
@@ -489,7 +490,15 @@ def apply_velocity_law(prog, board, fk=None):
             sig += list(sg.sigma)
             parts.append({'acao': ln.label, 'i0': i0 - 1, 'i1': len(Q) - 1, 'contacto': ln.contact,
                           'v_max': ln.speed})
-        Q, S = np.array(Q), np.array(S)
+        Q, S, VL = np.array(Q), np.array(S), np.array(VL)
+        # the real arm follows the command ~0.1 s late and brakes more softly: the transit reaches
+        # v_contacto `settle` before the top of each final approach, so that the arm is already
+        # down to v_contacto when the descent starts (measured on the Lite 6)
+        for k, pt in enumerate(parts):
+            if pt['contacto'] and k > 0:
+                corner = S[pt['i0']]
+                near = (S >= corner - vs['settle']) & (S <= corner)
+                VL[near] = np.minimum(VL[near], pt['v_max'])
         v = speed_limits_profile(S, VL, vs['a_max'])
         dt = interval_times(S, v, Q, vs['qdot_max'])
         # monotonic decrease from the transit peak to the start of each final approach

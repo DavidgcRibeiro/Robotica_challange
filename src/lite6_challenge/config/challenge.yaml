@@ -60,6 +60,8 @@ speeds:                       # lei de velocidade (FR-04, trajectory.py), ponta 
   v_contacto: 0.020           # m/s, maximo em toda a aproximacao final (descida ate ao contacto)
   a_max: 0.25                 # m/s^2, rampas de aceleracao/desaceleracao (trocos parabolicos)
   qdot_max: 0.9               # rad/s, nenhuma junta mais depressa (perto da singularidade do punho)
+  settle: 0.008               # m antes do topo de cada descida final ja a v_contacto (o braco real
+                              # segue o comando ~0.1 s atrasado e travava ainda dentro da descida)
 
 home:                         # FR-01, T-06: configuracao FIXA das juntas (graus), igual em todas as jogadas
   q_deg: [0.0, -39.81, 8.65, 0.0, 48.45, 0.0]

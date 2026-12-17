@@ -427,3 +427,24 @@ def test_joint_speed_cap_keeps_the_decrease_monotonic():
     dt2 = enforce_monotonic_decrease(s, dt, [(0, 10)])
     v = np.diff(s) / dt2
     assert np.all(np.diff(v) <= 1e-12) and v[3] == pytest.approx(0.02)
+
+
+def test_transit_reaches_v_contacto_before_the_corner():
+    """The real arm lags ~0.1 s: the commanded speed is already v_contacto `settle` before the top
+    of every final approach."""
+    from lite6_challenge.trajectory import tip_speed_profile
+    b = boards()[0][1]
+    vs = E.velocity_settings(b)
+    prog = E.plan_program(b, [('x1', 'b2', 't')], E.home_q(b), E.ik_lw2, E.fk_lw1)
+    law = E.apply_velocity_law(prog, b)
+    for a, seg in zip(law.actions, law.solved):
+        if not isinstance(a, E.Chain):
+            continue
+        tips = np.array([E.tip_of(b, q, E.fk_lw1) for q in seg.q])
+        tm, v = tip_speed_profile(tips, seg.t)
+        S = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(tips, axis=0), axis=1))]
+        for k, p in enumerate(a.parts):
+            if p['contacto'] and k > 0:
+                corner_t = p['t0']
+                before = (tm < corner_t) & (tm > corner_t - 0.3)
+                assert np.all(v[before] <= vs['v_contacto'] * 1.001)
